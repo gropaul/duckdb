@@ -106,7 +106,7 @@ private:
    dict_info) is published by FinishInitWithLayout on the first build chunk, so slot widths (and the dictionary
    a narrowed slot indexes into) can be chosen from the data's actual runtime encoding. Until then the JHT is
    unusable except for the null-safe Count() / SizeInBytes() accessors; the layout-dependent accessors assert
-   IsLayoutFinalized(). ResetForNewIterationSinglePartition returns the JHT to the unpublished state so a recursive
+   IsLayoutFinalized(). ResetForNewIteration returns the JHT to the unpublished state so a recursive
    CTE iteration publishes afresh.
 */
 //! One build payload column of the dict-surviving optimisation: the row store carries a narrow index into `entry`
@@ -828,9 +828,8 @@ public:
 	//! Delete blocks that belong to the current partitioned HT
 	void Reset();
 	//! Collapses the sink collection to a single partition.
-	//! Used by recursive CTEs to avoid per-iteration overhead of managing many radix partitions
-	//! when only one thread is building the hash table.
-	void ResetForNewIterationSinglePartition();
+	//! Resets the HT for the next recursive CTE iteration, partitioned like a fresh build with radix_bits
+	void ResetForNewIteration(idx_t radix_bits);
 	//! Build HT for the next partitioned probe round
 	bool PrepareExternalFinalize(const idx_t max_ht_size);
 	//! Probe whatever we can, sink the rest into a thread-local HT

@@ -3110,11 +3110,8 @@ static void ResetMarkJoinInfo(JoinHashTable &ht) {
 	}
 }
 
-void JoinHashTable::ResetForNewIterationSinglePartition() {
-	// Always use a single partition (radix_bits=0) to avoid per-iteration overhead of resetting
-	// and re-creating many radix partitions when only one thread builds the hash table. This also
-	// keeps an unpublished shell consistent with the global radix bits when it is recycled.
-	radix_bits = 0;
+void JoinHashTable::ResetForNewIteration(const idx_t radix_bits_p) {
+	radix_bits = radix_bits_p;
 	InitializePartitionMasks();
 	perfect_hash_candidate.reset();
 	perfect_hash_table.reset();

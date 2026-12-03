@@ -399,8 +399,7 @@ public:
 	void Reset(ClientContext &context) override {
 		// Keep the previous iteration's bloom filter so its allocation can be reused.
 		auto recycled_bloom_filter = hash_table->HasSingleEqualityKey() ? hash_table->GetBloomFilter(0) : nullptr;
-		// Use single-partition mode on subsequent iterations to avoid 16-partition overhead for small joins.
-		hash_table->ResetForNewIterationSinglePartition();
+		hash_table->ResetForNewIteration(initial_radix_bits);
 		finalized = false;
 		active_local_states = 0;
 		total_size = 0;
@@ -417,7 +416,7 @@ public:
 		InitializePerExecutionState(context, std::move(recycled_bloom_filter));
 		// The next iteration's first chunk publishes the layout afresh: the rerun build may deliver a different
 		// dictionary (or none), so neither a narrowed slot nor the dictionary it indexes into can be carried over.
-		// ResetForNewIterationSinglePartition returned the global JHT to the unpublished state accordingly.
+		// ResetForNewIteration returned the global JHT to the unpublished state accordingly.
 		layout_gate.Reset();
 		GlobalSinkState::Reset(context);
 	}
@@ -542,7 +541,7 @@ public:
 		if (hash_table) {
 			// Drop the row data and the layout: the next iteration's first chunk republishes it, and Sink then
 			// reruns the lazy per-thread setup (FinishInitWithLayout + InitializeAppendState) against it.
-			hash_table->ResetForNewIterationSinglePartition();
+			hash_table->ResetForNewIteration(gstate.initial_radix_bits);
 		} else {
 			// HT was moved into gstate during a Combine that did not keep local hash tables. Rebuild against the
 			// global radix_bits so partition counts stay consistent in PrepareFinalize.
@@ -1527,7 +1526,17 @@ public:
 		return true;
 	}
 
+	//! Prepares spilling the probe side of an external join
+	void InitializeExternal(HashJoinGlobalSinkState &sink) {
+		if (spill_chunk.ColumnCount() == 0) {
+			spill_chunk.Initialize(BufferAllocator::Get(sink.context), sink.probe_types,
+			                       vector<bool>(sink.probe_types.size(), false));
+		}
+		sink.InitializeProbeSpill();
+	}
+
 	void Reset() override {
+		auto &sink = op.sink_state->Cast<HashJoinGlobalSinkState>();
 		ResetCachingState();
 		lhs_join_keys.Reset();
 		lhs_probe_data.Reset();
@@ -1538,8 +1547,11 @@ public:
 		if (spill_chunk.ColumnCount() != 0) {
 			spill_chunk.Reset();
 		}
+		if (sink.external) {
+			InitializeExternal(sink);
+		}
 		probe_state.dict_state.reset();
-		if (CanUseCompressedProbe(op.sink_state->Cast<HashJoinGlobalSinkState>(), op.conditions)) {
+		if (CanUseCompressedProbe(sink, op.conditions)) {
 			probe_state.dict_state = make_uniq<JoinHashTable::ProbeDictionaryState>();
 		}
 	}
@@ -1565,8 +1577,7 @@ unique_ptr<OperatorState> PhysicalHashJoin::GetOperatorState(ExecutionContext &c
 	TupleDataCollection::InitializeChunkState(state->join_key_state, condition_types);
 
 	if (sink.external) {
-		state->spill_chunk.Initialize(allocator, sink.probe_types, vector<bool>(sink.probe_types.size(), false));
-		sink.InitializeProbeSpill();
+		state->InitializeExternal(sink);
 	}
 
 	if (CanUseCompressedProbe(sink, conditions)) {
