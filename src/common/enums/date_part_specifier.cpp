@@ -129,7 +129,7 @@ static constexpr DatePartEntry DATE_PART_ENTRIES[101] = {{nullptr, DatePartSpeci
                                                          {"hours", DatePartSpecifier::HOUR}};
 
 static uint8_t DatePartHashChar(char c) {
-	return DATE_PART_ASSO_VALUES[StringUtil::ASCII_TO_LOWER_MAP[static_cast<uint8_t>(c)]];
+	return DATE_PART_ASSO_VALUES[static_cast<uint8_t>(StringUtil::CharacterToLower(c))];
 }
 
 static bool DatePartEquals(string_t input, const char *expected) {
@@ -139,8 +139,7 @@ static bool DatePartEquals(string_t input, const char *expected) {
 		if (expected[i] == '\0') {
 			return false;
 		}
-		if (StringUtil::ASCII_TO_LOWER_MAP[static_cast<uint8_t>(input_data[i])] !=
-		    StringUtil::ASCII_TO_LOWER_MAP[static_cast<uint8_t>(expected[i])]) {
+		if (StringUtil::CharacterToLower(input_data[i]) != StringUtil::CharacterToLower(expected[i])) {
 			return false;
 		}
 	}

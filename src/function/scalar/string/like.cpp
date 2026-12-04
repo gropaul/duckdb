@@ -202,7 +202,7 @@ struct ASCIILCaseReader {
 	}
 
 	static char Operation(const char *data, idx_t pos) {
-		return (char)StringUtil::ASCII_TO_LOWER_MAP[(uint8_t)data[pos]];
+		return StringUtil::CharacterToLower(data[pos]);
 	}
 };
 
