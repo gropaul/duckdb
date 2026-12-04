@@ -586,8 +586,8 @@ static bool GetCaseInsensitivePrefixBounds(const string &prefix, string &min_pre
 		if (byte & 0x80) {
 			return false;
 		}
-		auto lower_byte = StringUtil::ASCII_TO_LOWER_MAP[byte];
-		min_prefix.push_back(UnsafeNumericCast<char>(StringUtil::ASCII_TO_UPPER_MAP[byte]));
+		auto lower_byte = StringUtil::CharacterToLower(c);
+		min_prefix.push_back(StringUtil::CharacterToUpper(c));
 		switch (lower_byte) {
 		case 'i':
 			max_prefix += "\xC4\xB0"; // U+0130 LATIN CAPITAL LETTER I WITH DOT ABOVE
@@ -596,7 +596,7 @@ static bool GetCaseInsensitivePrefixBounds(const string &prefix, string &min_pre
 			max_prefix += "\xE2\x84\xAA"; // U+212A KELVIN SIGN
 			break;
 		default:
-			max_prefix.push_back(UnsafeNumericCast<char>(lower_byte));
+			max_prefix.push_back(lower_byte);
 			break;
 		}
 	}

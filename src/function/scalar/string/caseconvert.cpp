@@ -21,8 +21,8 @@ static string_t ASCIICaseConvert(StringHeap &heap, const char *input_data, idx_t
 	auto result_str = heap.EmptyString(output_length);
 	auto result_data = result_str.GetDataWriteable();
 	for (idx_t i = 0; i < input_length; i++) {
-		const auto c = uint8_t(input_data[i]);
-		result_data[i] = char(IS_UPPER ? c ^ (uint8_t(c - 'a') < 26) << 5 : c | (uint8_t(c - 'A') < 26) << 5);
+		result_data[i] =
+		    IS_UPPER ? StringUtil::CharacterToUpper(input_data[i]) : StringUtil::CharacterToLower(input_data[i]);
 	}
 	result_str.Finalize();
 	return result_str;
@@ -67,8 +67,8 @@ static void CaseConvert(const char *input_data, idx_t input_length, char *result
 			i += UnsafeNumericCast<idx_t>(sz);
 		} else {
 			// ascii
-			*result_data = UnsafeNumericCast<char>(IS_UPPER ? StringUtil::ASCII_TO_UPPER_MAP[uint8_t(input_data[i])]
-			                                                : StringUtil::ASCII_TO_LOWER_MAP[uint8_t(input_data[i])]);
+			*result_data =
+			    IS_UPPER ? StringUtil::CharacterToUpper(input_data[i]) : StringUtil::CharacterToLower(input_data[i]);
 			result_data++;
 			i++;
 		}

@@ -62,17 +62,14 @@ public:
 	static bool CharacterIsDigit(char c) {
 		return c >= '0' && c <= '9';
 	}
+	//! Branch-free, so loops over bytes auto-vectorize
 	static char CharacterToUpper(char c) {
-		if (c >= 'a' && c <= 'z') {
-			return UnsafeNumericCast<char>(c - ('a' - 'A'));
-		}
-		return c;
+		const auto byte = static_cast<uint8_t>(c);
+		return static_cast<char>(byte ^ (static_cast<uint8_t>(byte - 'a') < 26) << 5);
 	}
 	static char CharacterToLower(char c) {
-		if (c >= 'A' && c <= 'Z') {
-			return UnsafeNumericCast<char>(c + ('a' - 'A'));
-		}
-		return c;
+		const auto byte = static_cast<uint8_t>(c);
+		return static_cast<char>(byte | (static_cast<uint8_t>(byte - 'A') < 26) << 5);
 	}
 	static bool CharacterIsAlpha(char c) {
 		return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
@@ -387,8 +384,6 @@ public:
 	                                        const char *enum_name, const char *str_value);
 	DUCKDB_API static const char *EnumToString(const EnumStringLiteral enum_list[], idx_t enum_count,
 	                                           const char *enum_name, uint32_t enum_value);
-	DUCKDB_API static const uint8_t ASCII_TO_LOWER_MAP[];
-	DUCKDB_API static const uint8_t ASCII_TO_UPPER_MAP[];
 
 	static string TruncateUTF8TOByteLength(const char *data, idx_t length, idx_t max_bytes);
 };
