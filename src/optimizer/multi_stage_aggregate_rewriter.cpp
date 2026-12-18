@@ -720,7 +720,11 @@ bool MultiStageAggregateRewriter::TryRewrite(unique_ptr<LogicalOperator> &op) {
 		return false;
 	}
 
-	AggregateRewriteHelper::StageVolatileAggregateInputs(optimizer, aggr, op->children[0]);
+	if (aggr.expressions.size() > 1) {
+		AggregateRewriteHelper::StageAggregateInputs(optimizer, aggr, op->children[0]);
+	} else {
+		AggregateRewriteHelper::StageVolatileAggregateInputs(optimizer, aggr, op->children[0]);
+	}
 
 	vector<DistinctAggregateSet> distinct_sets;
 	vector<AggregateRewriteSet> rewrite_sets;

@@ -20,6 +20,9 @@ struct AggregateRewriteHelper {
 	static vector<Identifier> GenerateColumnNames(const string &prefix, idx_t column_count);
 	static unique_ptr<Expression> CopyAndRebind(const Expression &expr,
 	                                            const column_binding_map_t<ColumnBinding> &replacement_map);
+	//! Computes every group and aggregate input in a projection below the aggregate, so a branching rewrite
+	//! shares the computed inputs instead of the columns they are computed from
+	static void StageAggregateInputs(Optimizer &optimizer, LogicalAggregate &aggr, unique_ptr<LogicalOperator> &child);
 	static void StageVolatileAggregateInputs(Optimizer &optimizer, LogicalAggregate &aggr,
 	                                         unique_ptr<LogicalOperator> &child);
 	static unique_ptr<LogicalOperator> CreateCTERef(Optimizer &optimizer, TableIndex cte_index,

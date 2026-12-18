@@ -2,6 +2,7 @@
 #include "duckdb/common/operator/comparison_operators.hpp"
 #include "duckdb/common/smaller_binary.hpp"
 #include "duckdb/function/create_sort_key.hpp"
+#include "duckdb/function/scalar/variant_functions.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression_binder.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
@@ -171,6 +172,52 @@ void LeastGreatestFunction(DataChunk &args, ExpressionState &state, Vector &resu
 	result.SetVectorType(result_type);
 }
 
+//! VARIANT values are compared through their variant_comparator keys, like min/max, ORDER BY and comparisons
+template <class OP>
+void LeastGreatestVariantFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+	if (args.ColumnCount() == 1) {
+		result.Reference(args.data[0]);
+		return;
+	}
+	const auto count = args.size();
+	vector<Vector> keys;
+	for (idx_t col_idx = 0; col_idx < args.ColumnCount(); col_idx++) {
+		keys.emplace_back(LogicalType::BLOB, MaxValue<idx_t>(count, STANDARD_VECTOR_SIZE));
+		VariantComparatorFun::CreateKeys(args.data[col_idx], count, keys.back());
+	}
+	vector<idx_t> best(count, DConstants::INVALID_INDEX);
+	vector<string_t> best_key(count);
+	for (idx_t col_idx = 0; col_idx < keys.size(); col_idx++) {
+		auto entries = keys[col_idx].Values<string_t>();
+		for (idx_t i = 0; i < count; i++) {
+			auto entry = entries[i];
+			if (!entry.IsValid()) {
+				continue;
+			}
+			auto key = entry.GetValue();
+			if (best[i] == DConstants::INVALID_INDEX || OP::template Operation<string_t>(key, best_key[i])) {
+				best[i] = col_idx;
+				best_key[i] = key;
+			}
+		}
+	}
+	bool all_constant = true;
+	for (auto &arg : args.data) {
+		all_constant = all_constant && arg.GetVectorType() == VectorType::CONSTANT_VECTOR;
+	}
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	for (idx_t i = 0; i < count; i++) {
+		if (best[i] == DConstants::INVALID_INDEX) {
+			result.SetValue(i, Value(result.GetType()));
+		} else {
+			result.SetValue(i, args.data[best[i]].GetValue(i));
+		}
+	}
+	if (all_constant) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
 template <class LEAST_GREATER_OP>
 unique_ptr<BaseStatistics> PropagateLeastGreatestStats(ClientContext &context, FunctionStatisticsInput &input) {
 	auto &child_stats = input.child_stats;
@@ -264,6 +311,14 @@ void LeastGreatestResolveTypes(ResolveScalarFunctionTypesInput &input) {
 		break;
 	}
 	using OP = typename LEAST_GREATER_OP::OP;
+	if (child_type.id() == LogicalTypeId::VARIANT) {
+		bound_function.SetFunctionCallback(LeastGreatestVariantFunction<OP>);
+		for (auto &arg : bound_function.GetArguments()) {
+			arg = child_type;
+		}
+		bound_function.SetReturnType(child_type);
+		return;
+	}
 	switch (child_type.InternalType()) {
 #if !DUCKDB_SMALLER_BINARY(least_greatest_types)
 	case PhysicalType::BOOL:

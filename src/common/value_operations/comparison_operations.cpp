@@ -2,6 +2,7 @@
 #include "duckdb/common/operator/comparison_operators.hpp"
 #include "duckdb/common/uhugeint.hpp"
 #include "duckdb/common/value_operations/value_operations.hpp"
+#include "duckdb/function/scalar/variant_functions.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/function/scalar/variant_utils.hpp"
@@ -124,17 +125,17 @@ static bool TemplatedBooleanOperation(const Value &left, const Value &right) {
 			left_vec.Reference(left, count_t(1));
 			right_vec.Reference(right, count_t(1));
 
-			RecursiveUnifiedVectorFormat left_format;
-			RecursiveUnifiedVectorFormat right_format;
-			Vector::RecursiveToUnifiedFormat(left_vec, left_format);
-			Vector::RecursiveToUnifiedFormat(right_vec, right_format);
-
-			UnifiedVariantVectorData left_variant_data(left_format);
-			UnifiedVariantVectorData right_variant_data(right_format);
-
-			auto left_value = VariantUtils::ConvertVariantToValue(left_variant_data, 0, 0);
-			auto right_value = VariantUtils::ConvertVariantToValue(right_variant_data, 0, 0);
-			return TemplatedBooleanOperation<OP>(left_value, right_value);
+			// compare the variant_comparator keys, which order VARIANT values like SQL comparisons do
+			Vector left_keys(LogicalType::BLOB);
+			Vector right_keys(LogicalType::BLOB);
+			VariantComparatorFun::CreateKeys(left_vec, 1, left_keys);
+			VariantComparatorFun::CreateKeys(right_vec, 1, right_keys);
+			auto left_key = left_keys.GetValue(0);
+			auto right_key = right_keys.GetValue(0);
+			if (left_key.IsNull() || right_key.IsNull()) {
+				return OP::Operation(left_key.IsNull(), right_key.IsNull());
+			}
+			return OP::Operation(StringValue::Get(left_key), StringValue::Get(right_key));
 		}
 		auto &left_children = StructValue::GetChildren(left);
 		auto &right_children = StructValue::GetChildren(right);

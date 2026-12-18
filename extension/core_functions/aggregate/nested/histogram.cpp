@@ -273,6 +273,12 @@ unique_ptr<FunctionData> HistogramBindFunction(BindAggregateFunctionInput &input
 	if (arguments[0]->GetReturnType().id() == LogicalTypeId::UNKNOWN) {
 		throw ParameterNotResolvedException();
 	}
+	if (arguments[0]->GetReturnType().id() == LogicalTypeId::VARIANT) {
+		// count VARIANT values that compare equal as one value
+		vector<unique_ptr<Expression>> normalize_children;
+		normalize_children.push_back(std::move(arguments[0]));
+		arguments[0] = BindScalar(input.GetClientContext(), "variant_normalize", std::move(normalize_children));
+	}
 	function.ReplaceImplementation(GetHistogramFunction<IS_ORDERED>(arguments[0]->GetReturnType()));
 	function.SetRewriteCallback(RewriteHistogram, AggregateRewritePolicy::MANDATORY);
 	return make_uniq<VariableReturnBindData>(function.GetReturnType());

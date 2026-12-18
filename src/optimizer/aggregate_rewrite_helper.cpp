@@ -5,6 +5,7 @@
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
@@ -119,6 +120,56 @@ void AggregateRewriteHelper::StageVolatileAggregateInputs(Optimizer &optimizer, 
 		RebindExpression(expr, projection_replacements);
 	}
 
+	child = std::move(projection);
+}
+
+static void StageExpression(unique_ptr<Expression> &expr, TableIndex projection_index,
+                            vector<unique_ptr<Expression>> &projection_expressions) {
+	if (!expr || expr->IsFoldable()) {
+		return;
+	}
+	idx_t column_index = projection_expressions.size();
+	if (!expr->IsVolatile()) {
+		for (idx_t i = 0; i < projection_expressions.size(); i++) {
+			if (!projection_expressions[i]->IsVolatile() && projection_expressions[i]->Equals(*expr)) {
+				column_index = i;
+				break;
+			}
+		}
+	}
+	auto return_type = expr->GetReturnType();
+	if (column_index == projection_expressions.size()) {
+		projection_expressions.push_back(std::move(expr));
+	}
+	expr = make_uniq<BoundColumnRefExpression>(return_type,
+	                                           ColumnBinding(projection_index, ProjectionIndex(column_index)));
+}
+
+void AggregateRewriteHelper::StageAggregateInputs(Optimizer &optimizer, LogicalAggregate &aggr,
+                                                  unique_ptr<LogicalOperator> &child) {
+	auto projection_index = optimizer.binder.GenerateTableIndex();
+	vector<unique_ptr<Expression>> expressions;
+	for (auto &group : aggr.groups) {
+		StageExpression(group, projection_index, expressions);
+	}
+	for (auto &expr : aggr.expressions) {
+		auto &aggregate = expr->Cast<BoundAggregateExpression>();
+		for (auto &child_expr : aggregate.GetChildrenMutable()) {
+			StageExpression(child_expr, projection_index, expressions);
+		}
+		if (aggregate.GetOrderBys()) {
+			for (auto &order : aggregate.GetOrderBysMutable()->orders) {
+				StageExpression(order.expression, projection_index, expressions);
+			}
+		}
+		StageExpression(aggregate.GetFilterMutable(), projection_index, expressions);
+	}
+	if (expressions.empty()) {
+		// a projection needs at least one column
+		expressions.push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)));
+	}
+	auto projection = make_uniq<LogicalProjection>(projection_index, std::move(expressions));
+	projection->children.push_back(std::move(child));
 	child = std::move(projection);
 }
 
