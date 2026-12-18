@@ -891,6 +891,46 @@ static unique_ptr<ColumnReader> CreateInt96StructReader(ClientContext &context, 
 	return std::move(result);
 }
 
+//! Copies a VARIANT group schema, keeping in its 'typed_value' only the field groups along 'path'. A level whose key
+//! is not shredded (or whose typed_value is not an object) keeps only its 'value', which then holds the key.
+//! 'pruned_levels' is the number of levels whose 'typed_value' was descended into.
+static ParquetColumnSchema PruneVariantGroup(const ParquetColumnSchema &group, const vector<string> &path, idx_t depth,
+                                             idx_t &pruned_levels) {
+	ParquetColumnSchema result(group);
+	if (depth >= path.size()) {
+		return result;
+	}
+	auto typed_value_index = group.GetChildIndexByName("typed_value");
+	if (!typed_value_index.IsValid()) {
+		return result;
+	}
+	auto &typed_value = group.GetChildByIndex(typed_value_index.GetIndex());
+	optional_idx field_index;
+	if (StructType::IsStruct(typed_value.type)) {
+		field_index = typed_value.GetChildIndexByName(path[depth]);
+	}
+	if (!field_index.IsValid()) {
+		result.children.erase(result.children.begin() + NumericCast<int64_t>(typed_value_index.GetIndex()));
+	} else {
+		pruned_levels = depth + 1;
+		auto &field = typed_value.GetChildByIndex(field_index.GetIndex());
+		auto &pruned_typed_value = result.children[typed_value_index.GetIndex()];
+		pruned_typed_value.children.clear();
+		pruned_typed_value.children.push_back(PruneVariantGroup(field, path, depth + 1, pruned_levels));
+		child_list_t<LogicalType> typed_children;
+		typed_children.emplace_back(field.name, pruned_typed_value.children[0].type);
+		pruned_typed_value.type = LogicalType::STRUCT(std::move(typed_children));
+	}
+	if (result.type.id() != LogicalTypeId::VARIANT) {
+		child_list_t<LogicalType> group_children;
+		for (auto &child : result.children) {
+			group_children.emplace_back(child.name, child.type);
+		}
+		result.type = LogicalType::STRUCT(std::move(group_children));
+	}
+	return result;
+}
+
 unique_ptr<ColumnReader> ParquetReader::CreateReaderRecursive(ClientContext &context, const ColumnIndex &column_id,
                                                               const ParquetColumnSchema &schema) const {
 	auto &indexes = column_id.GetChildIndexes();
@@ -984,12 +1024,33 @@ unique_ptr<ColumnReader> ParquetReader::CreateReaderRecursive(ClientContext &con
 				return CreateReaderRecursive(context, typed_value_index, typed_value_schema);
 			}
 		}
-		for (idx_t child_index = 0; child_index < schema.children.size(); child_index++) {
+		unique_ptr<ParquetColumnSchema> pruned_schema;
+		idx_t pruned_levels = 0;
+		if (schema.children.size() == 3 && column_id.IsPushdownExtract()) {
+			//! read 'typed_value' only along the extracted path
+			vector<string> path;
+			reference<const ColumnIndex> current(column_id.GetChildIndex(0));
+			while (true) {
+				path.push_back(current.get().GetFieldName());
+				if (!current.get().HasChildren()) {
+					break;
+				}
+				current = current.get().GetChildIndex(0);
+			}
+			pruned_schema = make_uniq<ParquetColumnSchema>(PruneVariantGroup(schema, path, 0, pruned_levels));
+		}
+		auto &read_schema = pruned_schema ? *pruned_schema : schema;
+		children.clear();
+		children.resize(read_schema.children.size());
+		for (idx_t child_index = 0; child_index < read_schema.children.size(); child_index++) {
 			children[child_index] =
-			    CreateReaderRecursive(context, ColumnIndex(child_index), schema.children[child_index]);
+			    CreateReaderRecursive(context, ColumnIndex(child_index), read_schema.children[child_index]);
 		}
 		// Create the VariantColumnReader with the column index, so we can perform the extract at Read
-		auto column_reader = make_uniq<VariantColumnReader>(context, *this, schema, std::move(children), column_id);
+		auto column_reader =
+		    make_uniq<VariantColumnReader>(context, *this, read_schema, std::move(children), column_id);
+		column_reader->owned_schema = std::move(pruned_schema);
+		column_reader->residual_levels = pruned_levels;
 
 		if (!column_id.IsPushdownExtract() || column_id.GetScanType().id() == LogicalTypeId::VARIANT) {
 			return std::move(column_reader);

@@ -5,6 +5,7 @@
 #include "duckdb/function/builtin_function_lookup.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression_binder.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
@@ -104,7 +105,12 @@ unique_ptr<AggregateRewritePlan> FrequencyAggregateRewrite::Create(AggregateRewr
 	for (auto &group : op.groups) {
 		frequency_groups.push_back(group->Copy());
 	}
-	frequency_groups.push_back(input.aggregate.GetChildren()[0]->Copy());
+	// group on the collated value (e.g. variant_comparator for VARIANT), so values that compare equal are counted
+	// together; the value itself is then a representative taken with first()
+	auto collated_value = input.aggregate.GetChildren()[0]->Copy();
+	const bool collated =
+	    ExpressionBinder::PushCollation(input.context, collated_value, collated_value->GetReturnType());
+	frequency_groups.push_back(std::move(collated_value));
 
 	optional_idx filter_column;
 	if (input.aggregate.GetFilter()) {
@@ -119,6 +125,18 @@ unique_ptr<AggregateRewritePlan> FrequencyAggregateRewrite::Create(AggregateRewr
 		FunctionBinder function_binder(input.context);
 		auto count_star = GetBuiltinAggregateFunction(input.context, CountStarFun::Name, {});
 		frequency_aggregates.push_back(function_binder.BindAggregateFunction(std::move(count_star), {}));
+	}
+
+	optional_idx representative_column;
+	if (collated) {
+		representative_column = frequency_aggregates.size();
+		auto first_fun = GetBuiltinAggregateFunction(input.context, FirstFun::Name,
+		                                             {input.aggregate.GetChildren()[0]->GetReturnType()});
+		vector<unique_ptr<Expression>> first_children;
+		first_children.push_back(input.aggregate.GetChildren()[0]->Copy());
+		FunctionBinder function_binder(input.context);
+		frequency_aggregates.push_back(
+		    function_binder.BindAggregateFunction(std::move(first_fun), std::move(first_children)));
 	}
 
 	optional_idx order_column;
@@ -144,9 +162,11 @@ unique_ptr<AggregateRewritePlan> FrequencyAggregateRewrite::Create(AggregateRewr
 		    op.groups[group_idx]->GetReturnType(), ColumnBinding(frequency_group_index, ProjectionIndex(group_idx))));
 	}
 
-	auto value =
-	    make_uniq<BoundColumnRefExpression>(input.aggregate.GetChildren()[0]->GetReturnType(),
-	                                        ColumnBinding(frequency_group_index, ProjectionIndex(group_count)));
+	auto value = make_uniq<BoundColumnRefExpression>(
+	    input.aggregate.GetChildren()[0]->GetReturnType(),
+	    representative_column.IsValid()
+	        ? ColumnBinding(frequency_aggregate_index, ProjectionIndex(representative_column.GetIndex()))
+	        : ColumnBinding(frequency_group_index, ProjectionIndex(group_count)));
 	unique_ptr<Expression> frequency;
 	if (count_column.IsValid()) {
 		frequency = make_uniq<BoundColumnRefExpression>(

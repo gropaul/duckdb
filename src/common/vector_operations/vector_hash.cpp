@@ -15,7 +15,6 @@
 #include "duckdb/common/uhugeint.hpp"
 #include "duckdb/common/value_operations/value_operations.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
-#include "duckdb/function/scalar/variant_functions.hpp"
 
 namespace duckdb {
 
@@ -310,27 +309,9 @@ void ArrayLoopHash(const Vector &input, Vector &hashes, const SelectionVector *r
 	}
 }
 
-//! VARIANT values hash their variant_comparator key, so values that compare equal hash equal
-static idx_t VariantKeyCount(const SelectionVector *rsel, idx_t count) {
-	idx_t key_count = count;
-	if (rsel) {
-		for (idx_t i = 0; i < count; i++) {
-			key_count = MaxValue<idx_t>(key_count, rsel->get_index(i) + 1);
-		}
-	}
-	return key_count;
-}
-
 template <bool HAS_RSEL>
 void HashTypeSwitch(const Vector &input, Vector &result, const SelectionVector *rsel, idx_t count) {
 	D_ASSERT(result.GetType().id() == LogicalType::HASH);
-	if (input.GetType().id() == LogicalTypeId::VARIANT) {
-		const auto key_count = VariantKeyCount(rsel, count);
-		Vector keys(LogicalType::BLOB, MaxValue<idx_t>(key_count, STANDARD_VECTOR_SIZE));
-		VariantComparatorFun::CreateKeys(input, key_count, keys);
-		HashTypeSwitch<HAS_RSEL>(keys, result, rsel, count);
-		return;
-	}
 	switch (input.GetType().InternalType()) {
 	case PhysicalType::BOOL:
 	case PhysicalType::INT8:
@@ -472,13 +453,6 @@ void TemplatedLoopCombineHash(const Vector &input, Vector &hashes, const Selecti
 template <bool HAS_RSEL>
 void CombineHashTypeSwitch(Vector &hashes, const Vector &input, const SelectionVector *rsel, idx_t count) {
 	D_ASSERT(hashes.GetType().id() == LogicalType::HASH);
-	if (input.GetType().id() == LogicalTypeId::VARIANT) {
-		const auto key_count = VariantKeyCount(rsel, count);
-		Vector keys(LogicalType::BLOB, MaxValue<idx_t>(key_count, STANDARD_VECTOR_SIZE));
-		VariantComparatorFun::CreateKeys(input, key_count, keys);
-		CombineHashTypeSwitch<HAS_RSEL>(hashes, keys, rsel, count);
-		return;
-	}
 	switch (input.GetType().InternalType()) {
 	case PhysicalType::BOOL:
 	case PhysicalType::INT8:

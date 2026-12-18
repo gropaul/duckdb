@@ -149,6 +149,28 @@ void VariantColumnReader::PrepareChunk(DataChunk &chunk, idx_t &capacity, const 
 	}
 }
 
+void VariantColumnReader::DropResiduals(Vector &group, idx_t levels, idx_t count) {
+	if (levels == 0) {
+		return;
+	}
+	auto &entries = StructVector::GetEntries(group);
+	if (entries.size() < 2) {
+		return;
+	}
+	auto &value = entries[0];
+	auto &typed_value = entries[1];
+	typed_value.Flatten();
+	value.Flatten();
+	auto &typed_validity = FlatVector::Validity(typed_value);
+	auto &value_validity = FlatVector::ValidityMutable(value);
+	for (idx_t i = 0; i < count; i++) {
+		if (typed_validity.RowIsValid(i)) {
+			value_validity.SetInvalid(i);
+		}
+	}
+	DropResiduals(StructVector::GetEntries(typed_value)[0], levels - 1, count);
+}
+
 idx_t VariantColumnReader::Read(ColumnReaderInput &input, Vector &result) {
 	if (pending_skips > 0) {
 		throw InternalException("VariantColumnReader cannot have pending skips");
@@ -192,6 +214,8 @@ idx_t VariantColumnReader::Read(ColumnReaderInput &input, Vector &result) {
 			    "The shredded Variant column did not contain the same amount of values for 'typed_value' and 'value'");
 		}
 	}
+	// the residual of an object whose typed_value holds the extracted key cannot contain that key
+	DropResiduals(intermediate_group, residual_levels, num_values);
 	// convert the actual columns
 	Convert(metadata_intermediate, intermediate_group, result, num_values);
 	if (index.IsPushdownExtract()) {

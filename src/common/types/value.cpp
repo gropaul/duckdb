@@ -2,6 +2,7 @@
 #include "duckdb/common/vector/map_vector.hpp"
 #include "duckdb/common/vector/variant_vector.hpp"
 #include "duckdb/common/types/value.hpp"
+#include "duckdb/function/scalar/variant_functions.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/limits.hpp"
@@ -1716,7 +1717,14 @@ hash_t Value::Hash() const {
 	}
 	Vector input(*this, count_t(1));
 	Vector result(LogicalType::HASH, 1);
-	VectorOperations::Hash(input, result);
+	if (type_.id() == LogicalTypeId::VARIANT) {
+		// VARIANT values that compare equal (see ValueOperations) must hash equal
+		Vector keys(LogicalType::BLOB);
+		VariantComparatorFun::CreateKeys(input, 1, keys);
+		VectorOperations::Hash(keys, result, 1);
+	} else {
+		VectorOperations::Hash(input, result);
+	}
 
 	if (result.GetVectorType() == VectorType::CONSTANT_VECTOR) {
 		return *ConstantVector::GetData<hash_t>(result);

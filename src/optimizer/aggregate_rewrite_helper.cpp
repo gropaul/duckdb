@@ -123,14 +123,32 @@ void AggregateRewriteHelper::StageVolatileAggregateInputs(Optimizer &optimizer, 
 	child = std::move(projection);
 }
 
-static void StageExpression(unique_ptr<Expression> &expr, TableIndex projection_index,
+//! Whether the expression computes something from a VARIANT or nested column (e.g. a field extract): staging it lets
+//! a branching rewrite share the computed value, so the scan only reads what is extracted instead of the column
+static bool ComputesFromNestedColumn(const Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		return false;
+	}
+	bool result = false;
+	ExpressionIterator::VisitExpression<BoundColumnRefExpression>(expr, [&](const BoundColumnRefExpression &colref) {
+		auto &type = colref.GetReturnType();
+		result = result || type.id() == LogicalTypeId::VARIANT || type.IsNested();
+	});
+	return result;
+}
+
+static void StageExpression(unique_ptr<Expression> &expr, TableIndex projection_index, idx_t column_offset,
                             vector<unique_ptr<Expression>> &projection_expressions) {
 	if (!expr || expr->IsFoldable()) {
 		return;
 	}
+	const bool is_volatile = expr->IsVolatile();
+	if (!is_volatile && !ComputesFromNestedColumn(*expr)) {
+		return;
+	}
 	idx_t column_index = projection_expressions.size();
-	if (!expr->IsVolatile()) {
-		for (idx_t i = 0; i < projection_expressions.size(); i++) {
+	if (!is_volatile) {
+		for (idx_t i = column_offset; i < projection_expressions.size(); i++) {
 			if (!projection_expressions[i]->IsVolatile() && projection_expressions[i]->Equals(*expr)) {
 				column_index = i;
 				break;
@@ -147,29 +165,39 @@ static void StageExpression(unique_ptr<Expression> &expr, TableIndex projection_
 
 void AggregateRewriteHelper::StageAggregateInputs(Optimizer &optimizer, LogicalAggregate &aggr,
                                                   unique_ptr<LogicalOperator> &child) {
+	auto child_bindings = child->GetColumnBindings();
 	auto projection_index = optimizer.binder.GenerateTableIndex();
-	vector<unique_ptr<Expression>> expressions;
+	auto projection = LogicalProjection::CreateIdentity(projection_index, std::move(child));
+	auto &expressions = projection->expressions;
+	const auto column_offset = expressions.size();
+
 	for (auto &group : aggr.groups) {
-		StageExpression(group, projection_index, expressions);
+		StageExpression(group, projection_index, column_offset, expressions);
 	}
 	for (auto &expr : aggr.expressions) {
 		auto &aggregate = expr->Cast<BoundAggregateExpression>();
 		for (auto &child_expr : aggregate.GetChildrenMutable()) {
-			StageExpression(child_expr, projection_index, expressions);
+			StageExpression(child_expr, projection_index, column_offset, expressions);
 		}
 		if (aggregate.GetOrderBys()) {
 			for (auto &order : aggregate.GetOrderBysMutable()->orders) {
-				StageExpression(order.expression, projection_index, expressions);
+				StageExpression(order.expression, projection_index, column_offset, expressions);
 			}
 		}
-		StageExpression(aggregate.GetFilterMutable(), projection_index, expressions);
+		StageExpression(aggregate.GetFilterMutable(), projection_index, column_offset, expressions);
 	}
-	if (expressions.empty()) {
-		// a projection needs at least one column
-		expressions.push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)));
+
+	// the remaining references to the child go through the identity columns
+	column_binding_map_t<ColumnBinding> projection_replacements;
+	for (idx_t col_idx = 0; col_idx < child_bindings.size(); col_idx++) {
+		projection_replacements[child_bindings[col_idx]] = ColumnBinding(projection_index, ProjectionIndex(col_idx));
 	}
-	auto projection = make_uniq<LogicalProjection>(projection_index, std::move(expressions));
-	projection->children.push_back(std::move(child));
+	for (auto &group : aggr.groups) {
+		RebindExpression(group, projection_replacements);
+	}
+	for (auto &expr : aggr.expressions) {
+		RebindExpression(expr, projection_replacements);
+	}
 	child = std::move(projection);
 }
 

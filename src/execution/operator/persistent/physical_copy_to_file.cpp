@@ -690,6 +690,7 @@ public:
 	PartitionWriteLease Acquire(const vector<Value> &values) DUCKDB_EXCLUDES(lock);
 	ReservationLock LockForReservation() DUCKDB_EXCLUDES(lock);
 	PartitionFileStateReservation ReserveFileState(ReservationLock &reservation_lock, const vector<Value> &values,
+	                                               const string &directory,
 	                                               FileCreationReason reason) DUCKDB_NO_THREAD_SAFETY_ANALYSIS;
 	//! Claims the directory of a partition, throws if another partition already owns it
 	void ClaimDirectory(ReservationLock &reservation_lock, const vector<Value> &values,
@@ -706,7 +707,9 @@ private:
 	ClientContext &context;
 	mutable annotated_mutex lock;
 	ActiveWrites active_writes DUCKDB_GUARDED_BY(lock);
-	vector_of_value_map_t<idx_t> previous_partitions DUCKDB_GUARDED_BY(lock);
+	//! The next file offset per partition directory: partition values that render to the same directory (e.g.
+	//! 1::VARIANT and '1'::VARIANT) share it, so their files do not overwrite each other
+	case_insensitive_map_t<idx_t> previous_partitions DUCKDB_GUARDED_BY(lock);
 	idx_t global_offset DUCKDB_GUARDED_BY(lock) = 0;
 	//! The claimed directory of each partition, and the partition owning each directory
 	vector_of_value_map_t<string> partition_directories DUCKDB_GUARDED_BY(lock);
@@ -2068,6 +2071,7 @@ void PartitionWriteManager::ClaimDirectory(ReservationLock &reservation_lock, co
 
 PartitionFileStateReservation
 PartitionWriteManager::ReserveFileState(ReservationLock &reservation_lock, const vector<Value> &values,
+                                        const string &directory,
                                         FileCreationReason reason) DUCKDB_NO_THREAD_SAFETY_ANALYSIS {
 	D_ASSERT(reservation_lock.guard.owns_lock());
 	PartitionFileStateReservation reservation;
@@ -2081,13 +2085,7 @@ PartitionWriteManager::ReserveFileState(ReservationLock &reservation_lock, const
 	}
 
 	if (UsePerPartitionFileOffsets(op)) {
-		if (reason == FileCreationReason::SORTED_RUN_BOUNDARY || reason == FileCreationReason::ROTATION) {
-			++previous_partitions[values];
-		}
-		auto prev_offset = previous_partitions.find(values);
-		if (prev_offset != previous_partitions.end()) {
-			reservation.offset = prev_offset->second;
-		}
+		reservation.offset = previous_partitions[directory]++;
 	} else {
 		reservation.offset = global_offset++;
 	}
@@ -2113,9 +2111,6 @@ FileStateHandle PartitionWriteManager::TakeInactiveFileStateLocked(ActiveWriteIt
 	D_ASSERT(entry->second->active_writes == 0);
 
 	auto file_state = std::move(entry->second->file_state);
-	if (UsePerPartitionFileOffsets(op)) {
-		++previous_partitions[entry->first];
-	}
 	active_writes.erase(entry);
 	return file_state;
 }
@@ -4189,7 +4184,8 @@ optional<PartitionFileRequest> PartitionFileRequestBuilder::Build() {
 		partitioned_copy.partition_writes.ClaimDirectory(reservation_lock, values, directory.relative_path);
 	}
 
-	reservation = partitioned_copy.partition_writes.ReserveFileState(reservation_lock, values, reason);
+	reservation =
+	    partitioned_copy.partition_writes.ReserveFileState(reservation_lock, values, directory.relative_path, reason);
 
 	auto &fs = FileSystem::GetFileSystem(context);
 	auto full_path = op.filename_pattern.CreateFilename(fs, directory.path, op.file_extension, reservation.offset);

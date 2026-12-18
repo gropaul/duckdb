@@ -4,6 +4,7 @@
 #include "duckdb/common/vector/vector_iterator.hpp"
 #include "duckdb/common/vector/vector_writer.hpp"
 #include "core_functions/aggregate/distributive_functions.hpp"
+#include "duckdb/planner/expression_binder.hpp"
 
 namespace duckdb {
 
@@ -144,6 +145,18 @@ void ApproxCountDistinctImportState(AggregateImportInputData &input) {
 	}
 }
 
+//! Count collated values (e.g. variant_comparator keys for VARIANT), so values that compare equal are counted once
+unique_ptr<FunctionData> ApproxCountDistinctBind(BindAggregateFunctionInput &input) {
+	auto &arguments = input.GetArguments();
+	auto &function = input.GetBoundFunction();
+	if (arguments[0]->GetReturnType().id() == LogicalTypeId::UNKNOWN) {
+		throw ParameterNotResolvedException();
+	}
+	ExpressionBinder::PushCollation(input.GetClientContext(), arguments[0], arguments[0]->GetReturnType());
+	function.GetArguments()[0] = arguments[0]->GetReturnType();
+	return nullptr;
+}
+
 AggregateFunction GetApproxCountDistinctFunction(const LogicalType &input_type) {
 	auto fun = AggregateFunction(
 	    {}, LogicalTypeId::BIGINT, AggregateFunction::StateSize<ApproxDistinctCountState>,
@@ -153,6 +166,7 @@ AggregateFunction GetApproxCountDistinctFunction(const LogicalType &input_type) 
 	    AggregateFunction::StateFinalize<ApproxDistinctCountState, int64_t, ApproxCountDistinctFunction>, nullptr);
 	fun.GetSignature().AddParameter("any", input_type);
 	fun.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	fun.SetBindCallback(ApproxCountDistinctBind);
 	fun.SetStateExportCallbacks(ApproxCountDistinctGetStateType, ApproxCountDistinctExportState,
 	                            ApproxCountDistinctImportState);
 	return fun;

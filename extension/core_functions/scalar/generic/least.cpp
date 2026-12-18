@@ -2,7 +2,8 @@
 #include "duckdb/common/operator/comparison_operators.hpp"
 #include "duckdb/common/smaller_binary.hpp"
 #include "duckdb/function/create_sort_key.hpp"
-#include "duckdb/function/scalar/variant_functions.hpp"
+#include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression_binder.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
@@ -172,46 +173,79 @@ void LeastGreatestFunction(DataChunk &args, ExpressionState &state, Vector &resu
 	result.SetVectorType(result_type);
 }
 
-//! VARIANT values are compared through their variant_comparator keys, like min/max, ORDER BY and comparisons
+//! Types with a collation (VARIANT, collated VARCHAR, nested types containing them, ...) compare their collated values,
+//! like min/max, ORDER BY and comparisons do; the winning input is then copied to the result
+struct LeastGreatestCollatedState : public FunctionLocalState {
+	LeastGreatestCollatedState(ClientContext &context, const LogicalType &type, OrderByNullType null_ordering)
+	    : executor(context), modifiers(OrderType::ASCENDING, null_ordering) {
+		collation = make_uniq<BoundReferenceExpression>(type, 0ULL);
+		ExpressionBinder::PushCollation(context, collation, type);
+		executor.AddExpression(*collation);
+		input.InitializeEmpty({type});
+	}
+
+	unique_ptr<Expression> collation;
+	ExpressionExecutor executor;
+	DataChunk input;
+	OrderModifiers modifiers;
+};
+
 template <class OP>
-void LeastGreatestVariantFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+unique_ptr<FunctionLocalState> LeastGreatestCollatedInit(ExpressionState &state, const BoundFunctionExpression &expr,
+                                                         FunctionData *bind_data) {
+	return make_uniq<LeastGreatestCollatedState>(state.GetContext(), expr.GetReturnType(), OP::NullOrdering());
+}
+
+static bool LeastGreatestNeedsCollation(ClientContext &context, const LogicalType &type) {
+	unique_ptr<Expression> probe = make_uniq<BoundReferenceExpression>(type, 0ULL);
+	return ExpressionBinder::PushCollation(context, probe, type);
+}
+
+template <class OP>
+void LeastGreatestCollatedFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	if (args.ColumnCount() == 1) {
 		result.Reference(args.data[0]);
 		return;
 	}
+	auto &lstate = ExecuteFunctionState::GetFunctionState(state)->Cast<LeastGreatestCollatedState>();
 	const auto count = args.size();
-	vector<Vector> keys;
-	for (idx_t col_idx = 0; col_idx < args.ColumnCount(); col_idx++) {
-		keys.emplace_back(LogicalType::BLOB, MaxValue<idx_t>(count, STANDARD_VECTOR_SIZE));
-		VariantComparatorFun::CreateKeys(args.data[col_idx], count, keys.back());
-	}
-	vector<idx_t> best(count, DConstants::INVALID_INDEX);
+	vector<Vector> sort_keys;
+	sort_keys.reserve(args.ColumnCount());
+	vector<idx_t> best(count, 0);
 	vector<string_t> best_key(count);
-	for (idx_t col_idx = 0; col_idx < keys.size(); col_idx++) {
-		auto entries = keys[col_idx].Values<string_t>();
+	bool all_constant = true;
+	for (idx_t col_idx = 0; col_idx < args.ColumnCount(); col_idx++) {
+		all_constant = all_constant && args.data[col_idx].GetVectorType() == VectorType::CONSTANT_VECTOR;
+		lstate.input.Reset();
+		lstate.input.data[0].Reference(args.data[col_idx]);
+		lstate.input.SetCardinality(count);
+		Vector collated(lstate.collation->GetReturnType(), count);
+		lstate.executor.ExecuteExpression(lstate.input, collated);
+		sort_keys.emplace_back(LogicalType::BLOB, count);
+		CreateSortKeyHelpers::CreateSortKey(collated, lstate.modifiers, sort_keys.back());
+		// NULLs are ordered last for least and first for greatest, so they only win if every input is NULL
+		auto keys = sort_keys.back().Values<string_t>();
 		for (idx_t i = 0; i < count; i++) {
-			auto entry = entries[i];
-			if (!entry.IsValid()) {
-				continue;
-			}
-			auto key = entry.GetValue();
-			if (best[i] == DConstants::INVALID_INDEX || OP::template Operation<string_t>(key, best_key[i])) {
+			auto key = keys[i].GetValue();
+			if (col_idx == 0 || OP::template Operation<string_t>(key, best_key[i])) {
 				best[i] = col_idx;
 				best_key[i] = key;
 			}
 		}
 	}
-	bool all_constant = true;
-	for (auto &arg : args.data) {
-		all_constant = all_constant && arg.GetVectorType() == VectorType::CONSTANT_VECTOR;
-	}
-	result.SetVectorType(VectorType::FLAT_VECTOR);
-	for (idx_t i = 0; i < count; i++) {
-		if (best[i] == DConstants::INVALID_INDEX) {
-			result.SetValue(i, Value(result.GetType()));
-		} else {
-			result.SetValue(i, args.data[best[i]].GetValue(i));
+	SelectionVector sel(count);
+	for (idx_t col_idx = 0; col_idx < args.ColumnCount(); col_idx++) {
+		idx_t selected = 0;
+		for (idx_t i = 0; i < count; i++) {
+			if (best[i] == col_idx) {
+				sel.set_index(selected++, i);
+			}
 		}
+		if (selected == 0) {
+			continue;
+		}
+		Vector winners(args.data[col_idx], sel, selected);
+		lstate.executor.FillSwitch(winners, result, sel, NumericCast<sel_t>(selected));
 	}
 	if (all_constant) {
 		result.SetVectorType(VectorType::CONSTANT_VECTOR);
@@ -311,8 +345,9 @@ void LeastGreatestResolveTypes(ResolveScalarFunctionTypesInput &input) {
 		break;
 	}
 	using OP = typename LEAST_GREATER_OP::OP;
-	if (child_type.id() == LogicalTypeId::VARIANT) {
-		bound_function.SetFunctionCallback(LeastGreatestVariantFunction<OP>);
+	if (LeastGreatestNeedsCollation(context, child_type)) {
+		bound_function.SetFunctionCallback(LeastGreatestCollatedFunction<OP>);
+		bound_function.SetInitStateCallback(LeastGreatestCollatedInit<LEAST_GREATER_OP>);
 		for (auto &arg : bound_function.GetArguments()) {
 			arg = child_type;
 		}
