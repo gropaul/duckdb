@@ -25,6 +25,57 @@ static void WriteShreddedPrimitive(UnifiedVariantVectorData &variant, Vector &re
 	}
 }
 
+//! The value of an integer of any width, false if 'type_id' is not an integer
+static bool TryDecodeInteger(UnifiedVariantVectorData &variant, idx_t row, uint32_t values_index,
+                             VariantLogicalType type_id, hugeint_t &result) {
+	auto ptr = const_data_ptr_cast(variant.GetData(row).GetData()) + variant.GetByteOffset(row, values_index);
+	switch (type_id) {
+	case VariantLogicalType::INT8:
+		result = Load<int8_t>(ptr);
+		return true;
+	case VariantLogicalType::INT16:
+		result = Load<int16_t>(ptr);
+		return true;
+	case VariantLogicalType::INT32:
+		result = Load<int32_t>(ptr);
+		return true;
+	case VariantLogicalType::INT64:
+		result = Load<int64_t>(ptr);
+		return true;
+	case VariantLogicalType::UINT8:
+		result = Load<uint8_t>(ptr);
+		return true;
+	case VariantLogicalType::UINT16:
+		result = Load<uint16_t>(ptr);
+		return true;
+	case VariantLogicalType::UINT32:
+		result = Load<uint32_t>(ptr);
+		return true;
+	case VariantLogicalType::UINT64:
+		result.upper = 0;
+		result.lower = Load<uint64_t>(ptr);
+		return true;
+	default:
+		return false;
+	}
+}
+
+template <class T>
+static void WriteShreddedInteger(UnifiedVariantVectorData &variant, Vector &result, const SelectionVector &sel,
+                                 const SelectionVector &value_index_sel, const SelectionVector &result_sel,
+                                 idx_t count) {
+	auto result_data = FlatVector::GetDataMutable<T>(result);
+	for (idx_t i = 0; i < count; i++) {
+		auto row = sel[i];
+		auto value_index = value_index_sel[i];
+		hugeint_t value;
+		if (!TryDecodeInteger(variant, row, value_index, variant.GetTypeId(row, value_index), value)) {
+			throw InternalException("Shredded integer value is not an integer");
+		}
+		result_data[result_sel[i]] = Hugeint::Cast<T>(value);
+	}
+}
+
 template <class T>
 static void WriteShreddedDecimal(UnifiedVariantVectorData &variant, Vector &result, const SelectionVector &sel,
                                  const SelectionVector &value_index_sel, const SelectionVector &result_sel,
@@ -96,9 +147,17 @@ void VariantShredding::WriteTypedPrimitiveValues(UnifiedVariantVectorData &varia
 	D_ASSERT(!type.IsNested());
 	switch (type.id()) {
 	case LogicalTypeId::TINYINT:
+		WriteShreddedInteger<int8_t>(variant, result, sel, value_index_sel, result_sel, count);
+		break;
 	case LogicalTypeId::SMALLINT:
+		WriteShreddedInteger<int16_t>(variant, result, sel, value_index_sel, result_sel, count);
+		break;
 	case LogicalTypeId::INTEGER:
+		WriteShreddedInteger<int32_t>(variant, result, sel, value_index_sel, result_sel, count);
+		break;
 	case LogicalTypeId::BIGINT:
+		WriteShreddedInteger<int64_t>(variant, result, sel, value_index_sel, result_sel, count);
+		break;
 	case LogicalTypeId::HUGEINT:
 	case LogicalTypeId::UTINYINT:
 	case LogicalTypeId::USMALLINT:
@@ -418,6 +477,26 @@ bool VariantShreddingState::ValueIsShredded(UnifiedVariantVectorData &variant, i
 	auto type_id = variant.GetTypeId(row, values_index);
 	if (!GetVariantTypes().count(type_id)) {
 		return false;
+	}
+	if (type.IsIntegral() && type.InternalType() != PhysicalType::INT128 && type.InternalType() != PhysicalType::UINT128) {
+		// an integer of another width is shredded if its value fits the shredded type
+		hugeint_t value;
+		if (!TryDecodeInteger(variant, row, values_index, type_id, value)) {
+			return true;
+		}
+		switch (type.id()) {
+		case LogicalTypeId::TINYINT:
+			return value >= NumericLimits<int8_t>::Minimum() && value <= NumericLimits<int8_t>::Maximum();
+		case LogicalTypeId::SMALLINT:
+			return value >= NumericLimits<int16_t>::Minimum() && value <= NumericLimits<int16_t>::Maximum();
+		case LogicalTypeId::INTEGER:
+			return value >= NumericLimits<int32_t>::Minimum() && value <= NumericLimits<int32_t>::Maximum();
+		case LogicalTypeId::BIGINT:
+			return value >= NumericLimits<int64_t>::Minimum() && value <= NumericLimits<int64_t>::Maximum();
+		default:
+			// the unsigned types only accept their own variant type
+			return true;
+		}
 	}
 	if (type_id == VariantLogicalType::DECIMAL) {
 		// the shredded column stores the unscaled value, so it only holds decimals of its scale that fit its width

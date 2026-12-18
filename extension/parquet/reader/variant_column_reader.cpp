@@ -153,12 +153,23 @@ void VariantColumnReader::DropResiduals(Vector &group, idx_t levels, idx_t count
 	if (levels == 0) {
 		return;
 	}
-	auto &entries = StructVector::GetEntries(group);
-	if (entries.size() < 2) {
+	optional_idx value_idx;
+	optional_idx typed_value_idx;
+	auto &child_types = StructType::GetChildTypes(group.GetType());
+	for (idx_t i = 0; i < child_types.size(); i++) {
+		auto &name = child_types[i].first.GetIdentifierName();
+		if (name == "value") {
+			value_idx = i;
+		} else if (name == "typed_value") {
+			typed_value_idx = i;
+		}
+	}
+	if (!value_idx.IsValid() || !typed_value_idx.IsValid()) {
 		return;
 	}
-	auto &value = entries[0];
-	auto &typed_value = entries[1];
+	auto &entries = StructVector::GetEntries(group);
+	auto &value = entries[value_idx.GetIndex()];
+	auto &typed_value = entries[typed_value_idx.GetIndex()];
 	typed_value.Flatten();
 	value.Flatten();
 	auto &typed_validity = FlatVector::Validity(typed_value);

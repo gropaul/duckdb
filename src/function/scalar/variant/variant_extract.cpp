@@ -41,8 +41,10 @@ static unique_ptr<BaseStatistics> VariantExtractPropagateStats(ClientContext &co
 	if (!is_shredded) {
 		return nullptr;
 	}
+	// only the extracted field of an object has to be fully shredded: a row without an object here extracts NULL
 	auto &shredded_stats = VariantStats::GetShreddedStats(variant_stats);
-	if (!VariantShreddedStats::IsFullyShredded(shredded_stats)) {
+	if (info.component.lookup_mode != VariantChildLookupMode::BY_KEY &&
+	    !VariantShreddedStats::IsFullyShredded(shredded_stats)) {
 		return nullptr;
 	}
 	auto found_stats = VariantShreddedStats::FindChildStats(shredded_stats, info.component);
@@ -51,6 +53,7 @@ static unique_ptr<BaseStatistics> VariantExtractPropagateStats(ClientContext &co
 	}
 
 	auto result = VariantStats::WrapExtractedFieldAsVariant(variant_stats, *found_stats);
+	result->SetHasNull();
 	if (info.component.lookup_mode == VariantChildLookupMode::BY_INDEX) {
 		// Element statistics do not account for NULLs from out-of-bounds array indexes.
 		result->SetHasNull();
@@ -142,28 +145,29 @@ static bool TryShreddedExtractRecursive(const Vector &input, const vector<Varian
 	return false;
 }
 
-//! Whether every row whose 'untyped_value_index' is set also has a 'typed_value': the unshredded part then only holds
-//! object residuals, which never contain a shredded key
-static bool UntypedOnlyResidual(const Vector &typed_value, const Vector &untyped_value_index, idx_t count) {
-	UnifiedVectorFormat typed_format;
-	UnifiedVectorFormat untyped_format;
-	typed_value.ToUnifiedFormat(count, typed_format);
-	untyped_value_index.ToUnifiedFormat(count, untyped_format);
+//! Clears the rows of 'mask' where 'vector' is NULL
+static void AndValidity(const Vector &vector, idx_t count, ValidityMask &mask) {
+	UnifiedVectorFormat format;
+	vector.ToUnifiedFormat(count, format);
+	if (!format.validity.CanHaveNull()) {
+		return;
+	}
 	for (idx_t i = 0; i < count; i++) {
-		if (untyped_format.validity.RowIsValid(untyped_format.sel->get_index(i)) &&
-		    !typed_format.validity.RowIsValid(typed_format.sel->get_index(i))) {
-			return false;
+		if (!format.validity.RowIsValid(format.sel->get_index(i))) {
+			mask.SetInvalid(i);
 		}
 	}
-	return true;
 }
 
-//! Extract a shredded key from a vector whose unshredded part is not empty, keeping the unshredded part for the rows
-//! whose extracted value did not fit the shredded type
+//! Extract a shredded key by referencing its column in the shredded part. An object is always stored in the
+//! 'typed_value' of a shredded object (so its leftover never holds a shredded key), so a row whose 'typed_value'
+//! along the path is NULL does not hold an object there, and the key extracts to NULL. The unshredded part is kept
+//! for the rows whose value of the key did not fit the shredded type.
 static bool TryPartiallyShreddedExtract(const Vector &variant_vec, const vector<VariantPathComponent> &components,
                                         Vector &result, idx_t count) {
 	auto &unshredded = ShreddedVector::GetUnshreddedVector(variant_vec);
 	reference<const Vector> node(ShreddedVector::GetShreddedVector(variant_vec));
+	ValidityMask validity(count);
 	for (auto &component : components) {
 		if (component.lookup_mode != VariantChildLookupMode::BY_KEY) {
 			return false;
@@ -182,9 +186,8 @@ static bool TryPartiallyShreddedExtract(const Vector &variant_vec, const vector<
 		    typed_value.GetVectorType() == VectorType::DICTIONARY_VECTOR) {
 			return false;
 		}
-		if (entries.size() > 1 && !UntypedOnlyResidual(typed_value, entries[1], count)) {
-			return false;
-		}
+		AndValidity(node.get(), count, validity);
+		AndValidity(typed_value, count, validity);
 		auto &field_types = StructType::GetChildTypes(typed_value.GetType());
 		auto &field_entries = StructVector::GetEntries(typed_value);
 		optional_idx field_idx;
@@ -204,7 +207,8 @@ static bool TryPartiallyShreddedExtract(const Vector &variant_vec, const vector<
 	if (node.get().GetVectorType() == VectorType::DICTIONARY_VECTOR) {
 		return false;
 	}
-	if (leaf_type.id() == LogicalTypeId::STRUCT) {
+	const bool struct_leaf = leaf_type.id() == LogicalTypeId::STRUCT;
+	if (struct_leaf) {
 		auto &leaf_children = StructType::GetChildTypes(leaf_type);
 		if (leaf_children.empty() || leaf_children[0].first.GetIdentifierName() != "typed_value" ||
 		    leaf_children[0].second.IsNested()) {
@@ -213,6 +217,8 @@ static bool TryPartiallyShreddedExtract(const Vector &variant_vec, const vector<
 	} else if (leaf_type.IsNested()) {
 		return false;
 	}
+	AndValidity(node.get(), count, validity);
+
 	child_list_t<LogicalType> shredded_children;
 	shredded_children.emplace_back("unshredded", unshredded.GetType());
 	shredded_children.emplace_back("shredded", leaf_type);
@@ -220,37 +226,50 @@ static bool TryPartiallyShreddedExtract(const Vector &variant_vec, const vector<
 	auto &shredded_entries = StructVector::GetEntries(shredded_vector);
 	shredded_entries[0].Reference(unshredded);
 	auto &leaf = shredded_entries[1];
-	auto &leaf_entries = StructVector::GetEntries(node.get());
-	if (leaf_type.id() != LogicalTypeId::STRUCT || leaf_entries.size() < 2) {
-		leaf.Reference(node.get());
+	if (!struct_leaf) {
+		if (validity.CanHaveNull()) {
+			// copy, so that the NULLs of the ancestors do not change the input
+			VectorOperations::Copy(node.get(), leaf, count, 0, 0);
+			leaf.Flatten();
+			auto &leaf_validity = FlatVector::ValidityMutable(leaf);
+			for (idx_t i = 0; i < count; i++) {
+				if (!validity.RowIsValid(i)) {
+					leaf_validity.SetInvalid(i);
+				}
+			}
+		} else {
+			leaf.Reference(node.get());
+		}
 	} else {
-		// a leftover VARIANT NULL extracts to a SQL NULL, like in the unshredded path
+		auto &leaf_entries = StructVector::GetEntries(node.get());
 		for (idx_t i = 0; i < leaf_entries.size(); i++) {
 			StructVector::GetEntries(leaf)[i].Reference(leaf_entries[i]);
 		}
-		UnifiedVectorFormat node_format;
-		UnifiedVectorFormat typed_format;
-		UnifiedVectorFormat untyped_format;
-		node.get().ToUnifiedFormat(count, node_format);
-		leaf_entries[0].ToUnifiedFormat(count, typed_format);
-		leaf_entries[1].ToUnifiedFormat(count, untyped_format);
-		RecursiveUnifiedVectorFormat unshredded_format;
-		Vector::RecursiveToUnifiedFormat(unshredded, unshredded_format);
-		UnifiedVariantVectorData variant(unshredded_format);
-		auto untyped_data = UnifiedVectorFormat::GetData<uint32_t>(untyped_format);
 		auto &leaf_validity = FlatVector::ValidityMutable(leaf);
 		for (idx_t i = 0; i < count; i++) {
-			if (!node_format.validity.RowIsValid(node_format.sel->get_index(i))) {
+			if (!validity.RowIsValid(i)) {
 				leaf_validity.SetInvalid(i);
-				continue;
 			}
-			if (typed_format.validity.RowIsValid(typed_format.sel->get_index(i))) {
-				continue;
-			}
-			auto untyped_idx = untyped_format.sel->get_index(i);
-			if (!untyped_format.validity.RowIsValid(untyped_idx) || untyped_data[untyped_idx] == 0 ||
-			    variant.GetTypeId(i, untyped_data[untyped_idx] - 1) == VariantLogicalType::VARIANT_NULL) {
-				leaf_validity.SetInvalid(i);
+		}
+		if (leaf_entries.size() > 1) {
+			// a leftover VARIANT NULL extracts to a SQL NULL, like in the unshredded path
+			UnifiedVectorFormat typed_format;
+			UnifiedVectorFormat untyped_format;
+			leaf_entries[0].ToUnifiedFormat(count, typed_format);
+			leaf_entries[1].ToUnifiedFormat(count, untyped_format);
+			RecursiveUnifiedVectorFormat unshredded_format;
+			Vector::RecursiveToUnifiedFormat(unshredded, unshredded_format);
+			UnifiedVariantVectorData variant(unshredded_format);
+			auto untyped_data = UnifiedVectorFormat::GetData<uint32_t>(untyped_format);
+			for (idx_t i = 0; i < count; i++) {
+				if (!leaf_validity.RowIsValid(i) || typed_format.validity.RowIsValid(typed_format.sel->get_index(i))) {
+					continue;
+				}
+				auto untyped_idx = untyped_format.sel->get_index(i);
+				if (!untyped_format.validity.RowIsValid(untyped_idx) || untyped_data[untyped_idx] == 0 ||
+				    variant.GetTypeId(i, untyped_data[untyped_idx] - 1) == VariantLogicalType::VARIANT_NULL) {
+					leaf_validity.SetInvalid(i);
+				}
 			}
 		}
 	}
@@ -265,8 +284,11 @@ static bool TryFromShreddedExtract(const Vector &variant_vec, const vector<Varia
 		// input vector is not shredded
 		return false;
 	}
+	if (TryPartiallyShreddedExtract(variant_vec, components, result, count)) {
+		return true;
+	}
 	if (!ShreddedVector::IsFullyShredded(variant_vec)) {
-		return TryPartiallyShreddedExtract(variant_vec, components, result, count);
+		return false;
 	}
 	auto &shredded_vec = ShreddedVector::GetShreddedVector(variant_vec);
 	return TryShreddedExtractRecursive(shredded_vec, components, result, count);

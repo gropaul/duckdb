@@ -384,23 +384,7 @@ bool IsVariantNull(const string &str) {
 // The conversion is best-effort and non-fatal: when the statistics of a particular (sub)node cannot be
 // converted, that node is left as UNKNOWN stats (which makes it "not fully shredded", so consumers fall
 // back to a full scan for that field) instead of discarding the statistics of the entire variant.
-//! Whether every 'value' blob is an object: their first (header) bytes are equal and encode the OBJECT basic type.
-//! An object is always stored in a shredded object's 'typed_value', so these blobs are only residuals of objects,
-//! which never contain a shredded key
-static bool OnlyObjectResiduals(const BaseStatistics &input) {
-	if (!StringStats::HasMinMax(input)) {
-		return false;
-	}
-	auto min = StringStats::Min(input);
-	auto max = StringStats::Max(input);
-	static constexpr uint8_t BASIC_TYPE_MASK = 0x03;
-	static constexpr uint8_t BASIC_TYPE_OBJECT = 0x02;
-	return !min.empty() && !max.empty() && min[0] == max[0] &&
-	       (static_cast<uint8_t>(min[0]) & BASIC_TYPE_MASK) == BASIC_TYPE_OBJECT;
-}
-
-static void ConvertUnshreddedStats(BaseStatistics &result, optional_ptr<BaseStatistics> input_p,
-                                   bool shredded_object = false) {
+static void ConvertUnshreddedStats(BaseStatistics &result, optional_ptr<BaseStatistics> input_p) {
 	D_ASSERT(result.GetType().id() == LogicalTypeId::UINTEGER);
 
 	if (!input_p) {
@@ -414,11 +398,6 @@ static void ConvertUnshreddedStats(BaseStatistics &result, optional_ptr<BaseStat
 
 	if (!result.CanHaveNoNull()) {
 		//! The overlay is entirely NULL -> no overlay values -> fully shredded
-		return;
-	}
-	if (shredded_object && OnlyObjectResiduals(input)) {
-		//! Only residuals of shredded objects, which do not affect the shredded fields
-		result.Set(StatsInfo::CANNOT_HAVE_VALID_VALUES);
 		return;
 	}
 	if (!StringStats::HasMinMax(input)) {
@@ -453,7 +432,7 @@ static void ConvertShreddedStatsItem(BaseStatistics &result, BaseStatistics &inp
 	auto &value_stats = StructStats::GetChildStats(input, 0);
 	auto &typed_value_input = StructStats::GetChildStats(input, 1);
 
-	ConvertUnshreddedStats(untyped_value_index_stats, value_stats, StructType::IsStruct(typed_value_result.GetType()));
+	ConvertUnshreddedStats(untyped_value_index_stats, value_stats);
 	ConvertShreddedStats(typed_value_result, typed_value_input);
 }
 
@@ -716,8 +695,7 @@ unique_ptr<BaseStatistics> ParquetStatisticsUtils::TransformColumnStatistics(con
 		auto value_stats = ParquetStatisticsUtils::TransformColumnStatistics(value, columns, parquet_options);
 		//! Best-effort: nodes whose stats can't be converted are left UNKNOWN (not fully shredded) rather
 		//! than discarding the statistics for the entire variant column
-		ConvertUnshreddedStats(untyped_value_index_stats, value_stats.get(),
-		                       StructType::IsStruct(typed_value_stats.GetType()));
+		ConvertUnshreddedStats(untyped_value_index_stats, value_stats.get());
 
 		auto parquet_typed_value_stats =
 		    ParquetStatisticsUtils::TransformColumnStatistics(typed_value, columns, parquet_options);

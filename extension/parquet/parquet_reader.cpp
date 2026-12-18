@@ -910,6 +910,10 @@ static ParquetColumnSchema PruneVariantGroup(const ParquetColumnSchema &group, c
 		field_index = typed_value.GetChildIndexByName(path[depth]);
 	}
 	if (!field_index.IsValid()) {
+		if (!group.GetChildIndexByName("value").IsValid()) {
+			// no 'value' to read the key from: keep the group as it is
+			return result;
+		}
 		result.children.erase(result.children.begin() + NumericCast<int64_t>(typed_value_index.GetIndex()));
 	} else {
 		pruned_levels = depth + 1;

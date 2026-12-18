@@ -284,11 +284,9 @@ bool VariantStats::IsShredded(const BaseStatistics &stats, const ColumnIndex &in
 
 	reference<const BaseStatistics> shredded_stats(VariantStats::GetShreddedStats(stats));
 	reference<const ColumnIndex> path_iter(index);
+	// only the extracted field has to be fully shredded: an object is always stored in the typed_value of a
+	// shredded object, so a row without one along the path extracts NULL
 	while (path_iter.get().HasChildren()) {
-		auto &current_stats = shredded_stats.get();
-		if (!VariantShreddedStats::IsFullyShredded(current_stats)) {
-			return false;
-		}
 		auto &current = path_iter.get();
 		auto &child = current.GetChildIndexes()[0];
 		VariantPathComponent path_component(child.GetFieldName());
@@ -818,12 +816,9 @@ unique_ptr<BaseStatistics> VariantStats::PushdownExtract(const BaseStatistics &s
 		return nullptr;
 	}
 
+	// only the extracted field has to be fully shredded: an object is always stored in the typed_value of a
+	// shredded object, so a row without one along the path extracts NULL
 	optional_ptr<const BaseStatistics> res(VariantStats::GetShreddedStats(stats));
-	if (!CanUseShreddedStats(res)) {
-		//! Not fully shredded, can't say anything meaningful about the stats
-		return nullptr;
-	}
-
 	reference<const StorageIndex> index_iter(index);
 	while (true) {
 		auto &current = index_iter.get();
@@ -831,11 +826,14 @@ unique_ptr<BaseStatistics> VariantStats::PushdownExtract(const BaseStatistics &s
 		auto &field_name = current.GetFieldName();
 		VariantPathComponent path(field_name);
 		res = VariantShreddedStats::FindChildStats(*res, path);
-		if (!CanUseShreddedStats(res)) {
-			//! Not fully shredded, can't say anything meaningful about the stats
+		if (!res) {
 			return nullptr;
 		}
 		if (!index_iter.get().HasChildren()) {
+			if (!CanUseShreddedStats(res)) {
+				//! Not fully shredded, can't say anything meaningful about the stats
+				return nullptr;
+			}
 			break;
 		}
 		index_iter = index_iter.get().GetChildIndex(0);
@@ -847,7 +845,9 @@ unique_ptr<BaseStatistics> VariantStats::PushdownExtract(const BaseStatistics &s
 	auto &child_type = typed_value_stats.type;
 	if (!last_index.HasType() || last_index.GetType().id() == LogicalTypeId::VARIANT) {
 		//! Return the variant stats, not the 'typed_value' (non-variant) stats, since there's no cast pushed down
-		return WrapExtractedFieldAsVariant(stats, shredded_child_stats);
+		auto wrapped = WrapExtractedFieldAsVariant(stats, shredded_child_stats);
+		wrapped->SetHasNull();
+		return wrapped;
 	}
 	if (!VariantShreddedStats::IsFullyShredded(shredded_child_stats)) {
 		//! Not all data is shredded, so there are values in the column that are not of the shredded type
@@ -857,9 +857,14 @@ unique_ptr<BaseStatistics> VariantStats::PushdownExtract(const BaseStatistics &s
 	auto &cast_type = last_index.GetType();
 	if (child_type != cast_type) {
 		//! FIXME: support try_cast
-		return CastStatistics::TryPropagate(typed_value_stats, child_type, cast_type);
+		auto cast_stats = CastStatistics::TryPropagate(typed_value_stats, child_type, cast_type);
+		if (cast_stats) {
+			cast_stats->SetHasNull();
+		}
+		return cast_stats;
 	}
 	auto result = typed_value_stats.ToUnique();
+	result->SetHasNull();
 	return result;
 }
 

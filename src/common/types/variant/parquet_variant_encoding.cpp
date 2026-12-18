@@ -175,13 +175,12 @@ static unordered_set<VariantLogicalType> GetVariantType(const LogicalType &type)
 	case LogicalTypeId::BOOLEAN:
 		return {VariantLogicalType::BOOL_TRUE, VariantLogicalType::BOOL_FALSE};
 	case LogicalTypeId::TINYINT:
-		return {VariantLogicalType::INT8};
 	case LogicalTypeId::SMALLINT:
-		return {VariantLogicalType::INT16};
 	case LogicalTypeId::INTEGER:
-		return {VariantLogicalType::INT32};
 	case LogicalTypeId::BIGINT:
-		return {VariantLogicalType::INT64};
+		//! integers of any width are one exact numeric type in the Parquet Variant, values that fit are shredded
+		return {VariantLogicalType::INT8,   VariantLogicalType::INT16,  VariantLogicalType::INT32,  VariantLogicalType::INT64,
+		        VariantLogicalType::UINT8,  VariantLogicalType::UINT16, VariantLogicalType::UINT32, VariantLogicalType::UINT64};
 	case LogicalTypeId::FLOAT:
 		return {VariantLogicalType::FLOAT};
 	case LogicalTypeId::DOUBLE:
