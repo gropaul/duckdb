@@ -148,12 +148,10 @@ void ApproxCountDistinctImportState(AggregateImportInputData &input) {
 //! Count collated values (e.g. variant_comparator keys for VARIANT), so values that compare equal are counted once
 unique_ptr<FunctionData> ApproxCountDistinctBind(BindAggregateFunctionInput &input) {
 	auto &arguments = input.GetArguments();
-	auto &function = input.GetBoundFunction();
 	if (arguments[0]->GetReturnType().id() == LogicalTypeId::UNKNOWN) {
 		throw ParameterNotResolvedException();
 	}
 	ExpressionBinder::PushCollation(input.GetClientContext(), arguments[0], arguments[0]->GetReturnType());
-	function.GetArguments()[0] = arguments[0]->GetReturnType();
 	return nullptr;
 }
 

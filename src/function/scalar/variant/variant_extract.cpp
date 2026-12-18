@@ -169,7 +169,7 @@ static bool TryPartiallyShreddedExtract(const Vector &variant_vec, const vector<
 			return false;
 		}
 		auto &node_type = node.get().GetType();
-		if (node_type.id() != LogicalTypeId::STRUCT) {
+		if (node_type.id() != LogicalTypeId::STRUCT || node.get().GetVectorType() == VectorType::DICTIONARY_VECTOR) {
 			return false;
 		}
 		auto &node_children = StructType::GetChildTypes(node_type);
@@ -178,7 +178,8 @@ static bool TryPartiallyShreddedExtract(const Vector &variant_vec, const vector<
 		}
 		auto &entries = StructVector::GetEntries(node.get());
 		auto &typed_value = entries[0];
-		if (typed_value.GetType().id() != LogicalTypeId::STRUCT) {
+		if (typed_value.GetType().id() != LogicalTypeId::STRUCT ||
+		    typed_value.GetVectorType() == VectorType::DICTIONARY_VECTOR) {
 			return false;
 		}
 		if (entries.size() > 1 && !UntypedOnlyResidual(typed_value, entries[1], count)) {
@@ -200,6 +201,9 @@ static bool TryPartiallyShreddedExtract(const Vector &variant_vec, const vector<
 	}
 	// the leaf is a primitive, or a primitive 'typed_value' next to an 'untyped_value_index'
 	auto &leaf_type = node.get().GetType();
+	if (node.get().GetVectorType() == VectorType::DICTIONARY_VECTOR) {
+		return false;
+	}
 	if (leaf_type.id() == LogicalTypeId::STRUCT) {
 		auto &leaf_children = StructType::GetChildTypes(leaf_type);
 		if (leaf_children.empty() || leaf_children[0].first.GetIdentifierName() != "typed_value" ||
@@ -215,7 +219,41 @@ static bool TryPartiallyShreddedExtract(const Vector &variant_vec, const vector<
 	Vector shredded_vector(LogicalType::STRUCT(std::move(shredded_children)), count);
 	auto &shredded_entries = StructVector::GetEntries(shredded_vector);
 	shredded_entries[0].Reference(unshredded);
-	shredded_entries[1].Reference(node.get());
+	auto &leaf = shredded_entries[1];
+	auto &leaf_entries = StructVector::GetEntries(node.get());
+	if (leaf_type.id() != LogicalTypeId::STRUCT || leaf_entries.size() < 2) {
+		leaf.Reference(node.get());
+	} else {
+		// a leftover VARIANT NULL extracts to a SQL NULL, like in the unshredded path
+		for (idx_t i = 0; i < leaf_entries.size(); i++) {
+			StructVector::GetEntries(leaf)[i].Reference(leaf_entries[i]);
+		}
+		UnifiedVectorFormat node_format;
+		UnifiedVectorFormat typed_format;
+		UnifiedVectorFormat untyped_format;
+		node.get().ToUnifiedFormat(count, node_format);
+		leaf_entries[0].ToUnifiedFormat(count, typed_format);
+		leaf_entries[1].ToUnifiedFormat(count, untyped_format);
+		RecursiveUnifiedVectorFormat unshredded_format;
+		Vector::RecursiveToUnifiedFormat(unshredded, unshredded_format);
+		UnifiedVariantVectorData variant(unshredded_format);
+		auto untyped_data = UnifiedVectorFormat::GetData<uint32_t>(untyped_format);
+		auto &leaf_validity = FlatVector::ValidityMutable(leaf);
+		for (idx_t i = 0; i < count; i++) {
+			if (!node_format.validity.RowIsValid(node_format.sel->get_index(i))) {
+				leaf_validity.SetInvalid(i);
+				continue;
+			}
+			if (typed_format.validity.RowIsValid(typed_format.sel->get_index(i))) {
+				continue;
+			}
+			auto untyped_idx = untyped_format.sel->get_index(i);
+			if (!untyped_format.validity.RowIsValid(untyped_idx) || untyped_data[untyped_idx] == 0 ||
+			    variant.GetTypeId(i, untyped_data[untyped_idx] - 1) == VariantLogicalType::VARIANT_NULL) {
+				leaf_validity.SetInvalid(i);
+			}
+		}
+	}
 	FlatVector::SetSize(shredded_vector, count_t(count));
 	result.Shred(shredded_vector, count);
 	return true;
