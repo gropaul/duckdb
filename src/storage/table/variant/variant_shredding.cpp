@@ -554,13 +554,12 @@ static vector<uint32_t> UnshreddedObjectChildren(UnifiedVariantVectorData &varia
                                                  DuckDBVariantShreddingState &shredding_state) {
 	auto nested_data = VariantUtils::DecodeNestedData(variant, row, value_index);
 
-	auto shredded_fields = shredding_state.ObjectFields();
 	vector<uint32_t> unshredded_children;
 	unshredded_children.reserve(nested_data.child_count);
 	for (uint32_t i = 0; i < nested_data.child_count; i++) {
 		auto keys_index = variant.GetKeysIndex(row, nested_data.children_idx + i);
 		auto &key = variant.GetKey(row, keys_index);
-		if (shredded_fields.count(key.GetString())) {
+		if (shredding_state.ShreddedFieldIndex(key).IsValid()) {
 			continue;
 		}
 		unshredded_children.emplace_back(i);
@@ -673,8 +672,7 @@ void DuckDBVariantShredding::WriteVariantValues(UnifiedVariantVectorData &varian
 
 	SelectionVector null_values;
 	if (shredding_state.count) {
-		WriteTypedValues(variant, typed_value, shredding_state.shredded_sel, shredding_state.values_index_sel,
-		                 shredding_state.result_sel, shredding_state.count);
+		WriteTypedValues(variant, typed_value, shredding_state);
 		//! Set the rows that aren't shredded to NULL
 		idx_t sel_idx = 0;
 		for (idx_t i = 0; i < count; i++) {

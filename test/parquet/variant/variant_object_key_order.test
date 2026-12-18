@@ -10,19 +10,19 @@ statement ok
 CREATE MACRO encode_variant(j) AS
 	variant_to_parquet_variant(j::JSON::VARIANT)::STRUCT(metadata BLOB, value BLOB);
 
-# The dictionary remains [c, b], but the object's field IDs must be [1, 0].
+# The dictionary is sorted to [b, c], so the object's field IDs are [0, 1].
 query II
 SELECT hex(p.metadata), hex(p.value)
 FROM (SELECT encode_variant('{"c":1,"b":2}') AS p);
 ----
-01020001026362	02020100000912180200000000000000180100000000000000
+11020001026263	02020001000912180200000000000000180100000000000000
 
 # Unsigned UTF-8 ordering includes empty keys, prefixes and case-sensitive names.
 query I
 SELECT hex(p.value)
 FROM (SELECT encode_variant('{"é":null,"a":true,"aa":false,"Z":null,"":null}') AS p);
 ----
-020504030102000001020304050000040800
+020500010203040001020304050000040800
 
 # Reordering differently shaped children must keep their nested offsets in sync.
 query II
@@ -31,7 +31,7 @@ FROM (
 	SELECT encode_variant('{"z":[{"c":true,"b":false}],"a":{"y":null,"x":[false,true]},"empty":{}}') AS p
 );
 ----
-0203010200000F121F02020605000708030200010208040002000003010009020204030001020804	{"a":{"x":[false,true],"y":null},"empty":{},"z":[{"b":false,"c":true}]}
+0203000306000F121F02020405000708030200010208040002000003010009020201020001020804	{"a":{"x":[false,true],"y":null},"empty":{},"z":[{"b":false,"c":true}]}
 
 query II
 SELECT hex(p.value), variant_bytes_to_variant(p.metadata || p.value)::JSON

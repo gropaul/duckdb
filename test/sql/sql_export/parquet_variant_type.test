@@ -11,20 +11,20 @@ SET debug_verify_statement='explain_sql_strict';
 query T
 SELECT variant_to_parquet_variant(NULL);
 ----
-{'metadata': '\\x01\\x00\\x00', 'value': '\\x00'}
+{'metadata': '\\x11\\x00\\x00', 'value': '\\x00'}
 
 query T
 SELECT variant_to_parquet_variant(i::VARIANT) FROM range(2) t(i);
 ----
-{'metadata': '\\x01\\x00\\x00', 'value': '\\x18\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00'}
-{'metadata': '\\x01\\x00\\x00', 'value': '\\x18\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00'}
+{'metadata': '\\x11\\x00\\x00', 'value': '\\x18\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00'}
+{'metadata': '\\x11\\x00\\x00', 'value': '\\x18\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00'}
 
 query T rowsort
 SELECT variant_to_parquet_variant(i::VARIANT) FROM (VALUES (1),(NULL),(1)) t(i);
 ----
-{'metadata': '\\x01\\x00\\x00', 'value': '\\x00'}
-{'metadata': '\\x01\\x00\\x00', 'value': '\\x14\\x01\\x00\\x00\\x00'}
-{'metadata': '\\x01\\x00\\x00', 'value': '\\x14\\x01\\x00\\x00\\x00'}
+{'metadata': '\\x11\\x00\\x00', 'value': '\\x00'}
+{'metadata': '\\x11\\x00\\x00', 'value': '\\x14\\x01\\x00\\x00\\x00'}
+{'metadata': '\\x11\\x00\\x00', 'value': '\\x14\\x01\\x00\\x00\\x00'}
 
 # TYPE values and nested types distinguish preserving an alias from dropping it.
 query T
@@ -45,12 +45,12 @@ STRUCT(v PARQUET_VARIANT)
 query T
 SELECT [variant_to_parquet_variant(NULL)];
 ----
-[{'metadata': '\\x01\\x00\\x00', 'value': '\\x00'}]
+[{'metadata': '\\x11\\x00\\x00', 'value': '\\x00'}]
 
 query T
 SELECT {'v': variant_to_parquet_variant(NULL)};
 ----
-{'v': {'metadata': '\\x01\\x00\\x00', 'value': '\\x00'}}
+{'v': {'metadata': '\\x11\\x00\\x00', 'value': '\\x00'}}
 
 # A SQL NULL in the aliased type is distinct from the encoded VARIANT null value.
 query II
@@ -67,7 +67,7 @@ query T
 SELECT variant_to_parquet_variant(i::VARIANT)::STRUCT(metadata BLOB, value BLOB)::PARQUET_VARIANT
 FROM range(1) t(i);
 ----
-{'metadata': '\\x01\\x00\\x00', 'value': '\\x18\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00'}
+{'metadata': '\\x11\\x00\\x00', 'value': '\\x18\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00'}
 
 # Registering the fixed type does not expose an unsupported shredding modifier.
 statement error

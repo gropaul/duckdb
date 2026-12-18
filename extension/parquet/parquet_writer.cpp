@@ -678,15 +678,13 @@ void ParquetWriter::VerifyPreparedRowGroup(const PreparedRowGroup &prepared) con
 }
 
 void ParquetWriter::InitializePreprocessing(unique_ptr<ParquetWriteTransformData> &transform_data) {
+	// only the columns that need a transform are transformed (and buffered again), the others are read as they are
 	vector<LogicalType> transformed_types;
 	for (idx_t col_idx = 0; col_idx < column_writers.size(); col_idx++) {
 		auto &column_writer = *column_writers[col_idx];
-		auto &original_type = options.sql_types[col_idx];
-		if (!column_writer.HasTransform()) {
-			transformed_types.push_back(original_type);
-			continue;
+		if (column_writer.HasTransform()) {
+			transformed_types.push_back(column_writer.TransformedType());
 		}
-		transformed_types.push_back(column_writer.TransformedType());
 	}
 	if (transform_data && transform_data->MatchesTypes(transformed_types)) {
 		return;
@@ -695,11 +693,10 @@ void ParquetWriter::InitializePreprocessing(unique_ptr<ParquetWriteTransformData
 	vector<unique_ptr<Expression>> transform_expressions;
 	for (idx_t col_idx = 0; col_idx < column_writers.size(); col_idx++) {
 		auto &column_writer = *column_writers[col_idx];
-		auto expr = make_uniq<BoundReferenceExpression>(options.sql_types[col_idx], col_idx);
 		if (!column_writer.HasTransform()) {
-			transform_expressions.push_back(std::move(expr));
 			continue;
 		}
+		auto expr = make_uniq<BoundReferenceExpression>(options.sql_types[col_idx], col_idx);
 		transform_expressions.push_back(column_writer.TransformExpression(std::move(expr)));
 	}
 	transform_data = make_uniq<ParquetWriteTransformData>(context, transformed_types, std::move(transform_expressions));
@@ -719,12 +716,22 @@ void ParquetWriter::PrepareRowGroup(ColumnDataCollection &raw_buffer, PreparedRo
 		}
 	}
 
-	reference<ColumnDataCollection> buffer_ref(raw_buffer);
+	// every column is read from the raw buffer, except the transformed columns, which are read from the transform
+	optional_ptr<ColumnDataCollection> transformed;
 	if (requires_transform) {
 		InitializePreprocessing(transform_data);
-		buffer_ref = transform_data->ApplyTransform(raw_buffer);
+		transformed = transform_data->ApplyTransform(raw_buffer);
 	}
-	auto &buffer = buffer_ref.get();
+	vector<pair<reference<ColumnDataCollection>, column_t>> column_sources;
+	column_t transformed_idx = 0;
+	for (idx_t col_idx = 0; col_idx < column_writers.size(); col_idx++) {
+		if (transformed && column_writers[col_idx]->HasTransform()) {
+			column_sources.emplace_back(*transformed, transformed_idx++);
+		} else {
+			column_sources.emplace_back(raw_buffer, col_idx);
+		}
+	}
+	auto &buffer = raw_buffer;
 
 	// We write 8 columns at a time so that iterating over ColumnDataCollection is more efficient
 	static constexpr idx_t COLUMNS_PER_PASS = 8;
@@ -744,20 +751,42 @@ void ParquetWriter::PrepareRowGroup(ColumnDataCollection &raw_buffer, PreparedRo
 	}
 
 	auto &states = result.states;
-	// iterate over each of the columns of the chunk collection and write them
+	// the write states add their column chunks to the row group, so they are created in column order
+	vector<unique_ptr<ColumnWriterState>> column_states;
+	for (auto &column_writer : column_writers) {
+		column_states.push_back(column_writer->InitializeWriteState(row_group));
+	}
+	// group the columns by the collection they are read from, then write them in passes of COLUMNS_PER_PASS
+	vector<vector<idx_t>> passes;
+	for (auto source : {&raw_buffer, transformed.get()}) {
+		if (!source) {
+			continue;
+		}
+		for (idx_t col_idx = 0; col_idx < column_writers.size(); col_idx++) {
+			if (&column_sources[col_idx].first.get() != source) {
+				continue;
+			}
+			if (passes.empty() || passes.back().size() == COLUMNS_PER_PASS ||
+			    &column_sources[passes.back()[0]].first.get() != source) {
+				passes.emplace_back();
+			}
+			passes.back().push_back(col_idx);
+		}
+	}
 	D_ASSERT(buffer.ColumnCount() == column_writers.size());
-	for (idx_t col_idx = 0; col_idx < buffer.ColumnCount(); col_idx += COLUMNS_PER_PASS) {
-		const auto next = MinValue<idx_t>(buffer.ColumnCount() - col_idx, COLUMNS_PER_PASS);
+	for (auto &pass : passes) {
+		auto &pass_buffer = column_sources[pass[0]].first.get();
+		const auto next = pass.size();
 		vector<column_t> column_ids;
 		vector<reference<ColumnWriter>> col_writers;
 		vector<unique_ptr<ColumnWriterState>> write_states;
 		for (idx_t i = 0; i < next; i++) {
-			column_ids.emplace_back(col_idx + i);
-			col_writers.emplace_back(*column_writers[column_ids.back()]);
-			write_states.emplace_back(col_writers.back().get().InitializeWriteState(row_group));
+			column_ids.emplace_back(column_sources[pass[i]].second);
+			col_writers.emplace_back(*column_writers[pass[i]]);
+			write_states.push_back(std::move(column_states[pass[i]]));
 		}
 
-		for (auto &chunk : buffer.Chunks(column_ids)) {
+		for (auto &chunk : pass_buffer.Chunks(column_ids)) {
 			for (idx_t i = 0; i < next; i++) {
 				if (col_writers[i].get().HasAnalyze()) {
 					col_writers[i].get().Analyze(*write_states[i], nullptr, chunk.data[i], chunk.size());
@@ -776,7 +805,7 @@ void ParquetWriter::PrepareRowGroup(ColumnDataCollection &raw_buffer, PreparedRo
 			write_state->definition_levels.reserve(buffer.Count());
 		}
 
-		for (auto &chunk : buffer.Chunks({column_ids})) {
+		for (auto &chunk : pass_buffer.Chunks({column_ids})) {
 			for (idx_t i = 0; i < next; i++) {
 				col_writers[i].get().Prepare(*write_states[i], nullptr, chunk.data[i], chunk.size(), true);
 			}
@@ -786,7 +815,7 @@ void ParquetWriter::PrepareRowGroup(ColumnDataCollection &raw_buffer, PreparedRo
 			col_writers[i].get().BeginWrite(*write_states[i]);
 		}
 
-		for (auto &chunk : buffer.Chunks({column_ids})) {
+		for (auto &chunk : pass_buffer.Chunks({column_ids})) {
 			for (idx_t i = 0; i < next; i++) {
 				col_writers[i].get().Write(*write_states[i], chunk.data[i], chunk.size());
 			}
@@ -796,9 +825,12 @@ void ParquetWriter::PrepareRowGroup(ColumnDataCollection &raw_buffer, PreparedRo
 			col_writers[i].get().PrepareWrite(*write_states[i]);
 		}
 
-		for (auto &write_state : write_states) {
-			states.push_back(std::move(write_state));
+		for (idx_t i = 0; i < next; i++) {
+			column_states[pass[i]] = std::move(write_states[i]);
 		}
+	}
+	for (auto &column_state : column_states) {
+		states.push_back(std::move(column_state));
 	}
 }
 

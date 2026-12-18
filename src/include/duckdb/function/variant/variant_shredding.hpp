@@ -6,6 +6,8 @@
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/common/unordered_set.hpp"
+#include "duckdb/common/string_map_set.hpp"
+#include "duckdb/common/optional_idx.hpp"
 #include "duckdb/function/scalar/variant_utils.hpp"
 
 namespace duckdb {
@@ -61,6 +63,8 @@ private:
 	vector<VariantColumnStatsData> columns;
 };
 
+struct VariantShreddingState;
+
 struct VariantShredding {
 public:
 	VariantShredding() {
@@ -83,13 +87,16 @@ protected:
 	idx_t untyped_value_index = VariantStats::UNTYPED_VALUE_INDEX;
 
 protected:
-	void WriteTypedValues(UnifiedVariantVectorData &variant, Vector &result, const SelectionVector &sel,
-	                      const SelectionVector &value_index_sel, const SelectionVector &result_sel, idx_t count);
+	void WriteTypedValues(UnifiedVariantVectorData &variant, Vector &result,
+	                      const VariantShreddingState &shredding_state);
 	virtual void WriteMissingField(Vector &vector, idx_t index);
+	//! Marks rows [0, count) of the untyped value vector as missing
+	virtual void WriteMissingFields(Vector &vector, idx_t count);
+	static void SetRowsInvalid(Vector &vector, idx_t count);
 
 private:
-	void WriteTypedObjectValues(UnifiedVariantVectorData &variant, Vector &result, const SelectionVector &sel,
-	                            const SelectionVector &value_index_sel, const SelectionVector &result_sel, idx_t count);
+	void WriteTypedObjectValues(UnifiedVariantVectorData &variant, Vector &result,
+	                            const VariantShreddingState &shredding_state);
 	void WriteTypedArrayValues(UnifiedVariantVectorData &variant, Vector &result, const SelectionVector &sel,
 	                           const SelectionVector &value_index_sel, const SelectionVector &result_sel, idx_t count);
 	void WriteTypedPrimitiveValues(UnifiedVariantVectorData &variant, Vector &result, const SelectionVector &sel,
@@ -106,7 +113,8 @@ public:
 public:
 	bool ValueIsShredded(UnifiedVariantVectorData &variant, idx_t row, uint32_t values_index);
 	void SetShredded(uint32_t row, uint32_t values_index, uint32_t result_idx);
-	unordered_set<string> ObjectFields() const;
+	//! Index of the shredded field named 'key', invalid if 'key' is not shredded
+	optional_idx ShreddedFieldIndex(const string_t &key) const;
 	virtual const unordered_set<VariantLogicalType> &GetVariantTypes() = 0;
 
 public:
@@ -120,6 +128,10 @@ public:
 	SelectionVector result_sel;
 	//! The amount of rows that are shredded on
 	idx_t count = 0;
+
+private:
+	//! Field name -> child index of the shredded STRUCT, keys point into 'type'
+	string_map_t<idx_t> shredded_field_indices;
 };
 
 } // namespace duckdb

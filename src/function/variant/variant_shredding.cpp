@@ -167,55 +167,106 @@ void VariantShredding::WriteMissingField(Vector &vector, idx_t index) {
 	FlatVector::GetDataMutable<uint32_t>(vector)[index] = 0;
 }
 
+void VariantShredding::WriteMissingFields(Vector &vector, idx_t count) {
+	memset(FlatVector::GetDataMutable<uint32_t>(vector), 0, count * sizeof(uint32_t));
+}
+
+void VariantShredding::SetRowsInvalid(Vector &vector, idx_t count) {
+	auto &validity = FlatVector::ValidityMutable(vector);
+	validity.EnsureWritable();
+	auto entries = validity.GetData();
+	auto full_entries = count / ValidityMask::BITS_PER_VALUE;
+	for (idx_t i = 0; i < full_entries; i++) {
+		entries[i] = 0;
+	}
+	auto remaining_bits = count % ValidityMask::BITS_PER_VALUE;
+	if (remaining_bits) {
+		entries[full_entries] &= ~((validity_t(1) << remaining_bits) - 1);
+	}
+}
+
 void VariantShredding::WriteTypedObjectValues(UnifiedVariantVectorData &variant, Vector &result,
-                                              const SelectionVector &sel, const SelectionVector &value_index_sel,
-                                              const SelectionVector &result_sel, idx_t count) {
+                                              const VariantShreddingState &shredding_state) {
+	auto &sel = shredding_state.shredded_sel;
+	auto &value_index_sel = shredding_state.values_index_sel;
+	auto &result_sel = shredding_state.result_sel;
+	auto count = shredding_state.count;
+
 	auto &type = result.GetType();
 	D_ASSERT(type.id() == LogicalTypeId::STRUCT);
 
 	auto &validity = FlatVector::ValidityMutable(result);
 	(void)validity;
 
-	//! Collect the nested data for the objects
-	const auto owned_nested_data = make_unsafe_uniq_array_uninitialized<VariantNestedData>(count);
-	array_ptr nested_data(owned_nested_data.get(), count);
+	auto &shredded_types = StructType::GetChildTypes(type);
+	auto &shredded_fields = StructVector::GetEntries(result);
+	D_ASSERT(shredded_types.size() == shredded_fields.size());
+	const auto field_count = shredded_types.size();
 
+	//! One pass over the children of every object, collecting the children whose key is a shredded field
+	vector<idx_t> field_offsets(field_count + 1, 0);
+	vector<idx_t> last_input_per_field(field_count, DConstants::INVALID_INDEX);
+	vector<idx_t> match_fields;
+	vector<idx_t> match_inputs;
+	vector<uint32_t> match_values_indexes;
 	for (idx_t i = 0; i < count; i++) {
 		auto row = sel[i];
 		//! When we're shredding an object, the top-level struct of it should always be valid
 		D_ASSERT(validity.RowIsValid(result_sel[i]));
 		auto value_index = value_index_sel[i];
 		D_ASSERT(variant.GetTypeId(row, value_index) == VariantLogicalType::OBJECT);
-		nested_data[i] = VariantUtils::DecodeNestedData(variant, row, value_index);
+		auto nested_data = VariantUtils::DecodeNestedData(variant, row, value_index);
+		for (idx_t child_idx = 0; child_idx < nested_data.child_count; child_idx++) {
+			auto children_index = nested_data.children_idx + child_idx;
+			auto &key = variant.GetKey(row, variant.GetKeysIndex(row, children_index));
+			auto field_idx = shredding_state.ShreddedFieldIndex(key);
+			if (!field_idx.IsValid()) {
+				continue;
+			}
+			auto field = field_idx.GetIndex();
+			if (last_input_per_field[field] == i) {
+				//! Duplicate key, the first occurrence wins
+				continue;
+			}
+			last_input_per_field[field] = i;
+			field_offsets[field + 1]++;
+			match_fields.push_back(field);
+			match_inputs.push_back(i);
+			match_values_indexes.push_back(variant.GetValuesIndex(row, children_index));
+		}
+	}
+	for (idx_t field = 0; field < field_count; field++) {
+		field_offsets[field + 1] += field_offsets[field];
 	}
 
-	auto &shredded_types = StructType::GetChildTypes(type);
-	auto &shredded_fields = StructVector::GetEntries(result);
-	D_ASSERT(shredded_types.size() == shredded_fields.size());
+	//! Group the matches by field, keeping input order within each field
+	const auto match_count = field_offsets[field_count];
+	SelectionVector child_row_sel(match_count);
+	SelectionVector child_values_indexes(match_count);
+	SelectionVector child_result_sel(match_count);
+	vector<idx_t> child_inputs(match_count);
+	auto write_offsets = field_offsets;
+	for (idx_t match = 0; match < match_count; match++) {
+		auto input = match_inputs[match];
+		auto pos = write_offsets[match_fields[match]]++;
+		child_row_sel[pos] = sel[input];
+		child_values_indexes[pos] = match_values_indexes[match];
+		child_result_sel[pos] = result_sel[input];
+		child_inputs[pos] = input;
+	}
 
-	SelectionVector child_values_indexes;
-	SelectionVector child_row_sel;
-	SelectionVector child_result_sel;
-	child_values_indexes.Initialize(count);
-	child_row_sel.Initialize(count);
-	child_result_sel.Initialize(count);
+	bool result_rows_are_prefix = true;
+	for (idx_t i = 0; i < count && result_rows_are_prefix; i++) {
+		result_rows_are_prefix = result_sel[i] == i;
+	}
 
-	for (idx_t child_idx = 0; child_idx < shredded_types.size(); child_idx++) {
-		auto &child_vec = shredded_fields[child_idx];
-		D_ASSERT(child_vec.GetType() == shredded_types[child_idx].second);
+	for (idx_t field = 0; field < field_count; field++) {
+		auto &child_vec = shredded_fields[field];
+		D_ASSERT(child_vec.GetType() == shredded_types[field].second);
+		auto field_start = field_offsets[field];
+		auto found_count = field_offsets[field + 1] - field_start;
 
-		//! Prepare the path component to perform the lookup for
-		auto &key = shredded_types[child_idx].first;
-		VariantPathComponent path_component;
-		path_component.lookup_mode = VariantChildLookupMode::BY_KEY;
-		path_component.key = key.GetIdentifierName();
-
-		ValidityMask lookup_validity(count);
-		ValidityMask all_valid_validity(count);
-		VariantUtils::FindChildValues(variant, path_component, sel, child_values_indexes, lookup_validity, nested_data,
-		                              all_valid_validity, count);
-
-		if (lookup_validity.CanHaveNull()) {
+		if (found_count < count) {
 			optional_ptr<Vector> typed_value_vector;
 			optional_ptr<Vector> untyped_value_vector;
 			if (child_vec.GetType().id() == LogicalTypeId::STRUCT) {
@@ -232,34 +283,48 @@ void VariantShredding::WriteTypedObjectValues(UnifiedVariantVectorData &variant,
 				typed_value_vector = child_vec;
 			}
 
-			//! For some of the rows the field is missing, adjust the selection vector to exclude these rows.
-			idx_t child_count = 0;
-			for (idx_t i = 0; i < count; i++) {
-				if (!lookup_validity.RowIsValid(i)) {
-					//! The field is missing, set the untyped value index to 0
+			if (!untyped_value_vector) {
+				throw InternalException("Field is missing but untyped_value_index is not set");
+			}
+			auto typed_internal_type =
+			    typed_value_vector ? typed_value_vector->GetType().InternalType() : PhysicalType::INVALID;
+			//! SetNull on a STRUCT or ARRAY also has to reach its children, so those take the per-row path
+			const bool typed_is_nested =
+			    typed_internal_type == PhysicalType::STRUCT || typed_internal_type == PhysicalType::ARRAY;
+			if (result_rows_are_prefix && !typed_is_nested) {
+				//! Mark every row missing, then the found rows present again
+				if (typed_value_vector) {
+					SetRowsInvalid(*typed_value_vector, count);
+				}
+				WriteMissingFields(*untyped_value_vector, count);
+				auto &untyped_validity = FlatVector::ValidityMutable(*untyped_value_vector);
+				for (idx_t found_idx = 0; found_idx < found_count; found_idx++) {
+					auto result_row = child_result_sel[field_start + found_idx];
+					if (typed_value_vector) {
+						FlatVector::ValidityMutable(*typed_value_vector).SetValid(result_row);
+					}
+					untyped_validity.SetValid(result_row);
+				}
+			} else {
+				idx_t found_idx = 0;
+				for (idx_t i = 0; i < count; i++) {
+					if (found_idx < found_count && child_inputs[field_start + found_idx] == i) {
+						found_idx++;
+						continue;
+					}
 					if (typed_value_vector) {
 						FlatVector::SetNull(*typed_value_vector, result_sel[i], true);
 					}
-					if (!untyped_value_vector) {
-						throw InternalException("Field is missing but untyped_value_index is not set");
-					}
 					WriteMissingField(*untyped_value_vector, result_sel[i]);
-					continue;
 				}
-
-				child_row_sel[child_count] = sel[i];
-				child_values_indexes[child_count] = child_values_indexes[i];
-				child_result_sel[child_count] = result_sel[i];
-				child_count++;
 			}
+		}
 
-			if (child_count) {
-				//! If not all rows are missing this field, write the values for it
-				WriteVariantValues(variant, child_vec, child_row_sel, child_values_indexes, child_result_sel,
-				                   child_count);
-			}
-		} else {
-			WriteVariantValues(variant, child_vec, &sel, child_values_indexes, result_sel, count);
+		if (found_count) {
+			SelectionVector field_row_sel(child_row_sel.data() + field_start, found_count);
+			SelectionVector field_values_indexes(child_values_indexes.data() + field_start, found_count);
+			SelectionVector field_result_sel(child_result_sel.data() + field_start, found_count);
+			WriteVariantValues(variant, child_vec, field_row_sel, field_values_indexes, field_result_sel, found_count);
 		}
 	}
 }
@@ -316,14 +381,18 @@ void VariantShredding::WriteTypedArrayValues(UnifiedVariantVectorData &variant, 
 	WriteVariantValues(variant, child_vector, child_sel, child_value_index_sel, child_result_sel, total_offset);
 }
 
-void VariantShredding::WriteTypedValues(UnifiedVariantVectorData &variant, Vector &result, const SelectionVector &sel,
-                                        const SelectionVector &value_index_sel, const SelectionVector &result_sel,
-                                        idx_t count) {
+void VariantShredding::WriteTypedValues(UnifiedVariantVectorData &variant, Vector &result,
+                                        const VariantShreddingState &shredding_state) {
 	auto &type = result.GetType();
+	D_ASSERT(type == shredding_state.type);
+	auto &sel = shredding_state.shredded_sel;
+	auto &value_index_sel = shredding_state.values_index_sel;
+	auto &result_sel = shredding_state.result_sel;
+	auto count = shredding_state.count;
 
 	if (type.id() == LogicalTypeId::STRUCT) {
 		//! Shredded OBJECT
-		WriteTypedObjectValues(variant, result, sel, value_index_sel, result_sel, count);
+		WriteTypedObjectValues(variant, result, shredding_state);
 	} else if (type.id() == LogicalTypeId::LIST) {
 		//! Shredded ARRAY
 		WriteTypedArrayValues(variant, result, sel, value_index_sel, result_sel, count);
@@ -335,6 +404,14 @@ void VariantShredding::WriteTypedValues(UnifiedVariantVectorData &variant, Vecto
 
 VariantShreddingState::VariantShreddingState(const LogicalType &type, idx_t total_count)
     : type(type), shredded_sel(total_count), values_index_sel(total_count), result_sel(total_count) {
+	if (type.id() != LogicalTypeId::STRUCT) {
+		return;
+	}
+	auto &child_types = StructType::GetChildTypes(type);
+	for (idx_t i = 0; i < child_types.size(); i++) {
+		auto &name = child_types[i].first.GetIdentifierName();
+		shredded_field_indices.emplace(string_t(name.c_str(), NumericCast<uint32_t>(name.size())), i);
+	}
 }
 
 bool VariantShreddingState::ValueIsShredded(UnifiedVariantVectorData &variant, idx_t row, uint32_t values_index) {
@@ -358,14 +435,12 @@ void VariantShreddingState::SetShredded(uint32_t row, uint32_t values_index, uin
 	count++;
 }
 
-unordered_set<string> VariantShreddingState::ObjectFields() const {
-	D_ASSERT(type.id() == LogicalTypeId::STRUCT);
-	unordered_set<string> res;
-	auto &child_types = StructType::GetChildTypes(type);
-	for (auto &entry : child_types) {
-		res.emplace(entry.first.GetIdentifierName());
+optional_idx VariantShreddingState::ShreddedFieldIndex(const string_t &key) const {
+	auto entry = shredded_field_indices.find(key);
+	if (entry == shredded_field_indices.end()) {
+		return optional_idx();
 	}
-	return res;
+	return entry->second;
 }
 
 } // namespace duckdb
