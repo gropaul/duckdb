@@ -142,6 +142,85 @@ static bool TryShreddedExtractRecursive(const Vector &input, const vector<Varian
 	return false;
 }
 
+//! Whether every row whose 'untyped_value_index' is set also has a 'typed_value': the unshredded part then only holds
+//! object residuals, which never contain a shredded key
+static bool UntypedOnlyResidual(const Vector &typed_value, const Vector &untyped_value_index, idx_t count) {
+	UnifiedVectorFormat typed_format;
+	UnifiedVectorFormat untyped_format;
+	typed_value.ToUnifiedFormat(count, typed_format);
+	untyped_value_index.ToUnifiedFormat(count, untyped_format);
+	for (idx_t i = 0; i < count; i++) {
+		if (untyped_format.validity.RowIsValid(untyped_format.sel->get_index(i)) &&
+		    !typed_format.validity.RowIsValid(typed_format.sel->get_index(i))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! Extract a shredded key from a vector whose unshredded part is not empty, keeping the unshredded part for the rows
+//! whose extracted value did not fit the shredded type
+static bool TryPartiallyShreddedExtract(const Vector &variant_vec, const vector<VariantPathComponent> &components,
+                                        Vector &result, idx_t count) {
+	auto &unshredded = ShreddedVector::GetUnshreddedVector(variant_vec);
+	reference<const Vector> node(ShreddedVector::GetShreddedVector(variant_vec));
+	for (auto &component : components) {
+		if (component.lookup_mode != VariantChildLookupMode::BY_KEY) {
+			return false;
+		}
+		auto &node_type = node.get().GetType();
+		if (node_type.id() != LogicalTypeId::STRUCT) {
+			return false;
+		}
+		auto &node_children = StructType::GetChildTypes(node_type);
+		if (node_children.empty() || node_children[0].first.GetIdentifierName() != "typed_value") {
+			return false;
+		}
+		auto &entries = StructVector::GetEntries(node.get());
+		auto &typed_value = entries[0];
+		if (typed_value.GetType().id() != LogicalTypeId::STRUCT) {
+			return false;
+		}
+		if (entries.size() > 1 && !UntypedOnlyResidual(typed_value, entries[1], count)) {
+			return false;
+		}
+		auto &field_types = StructType::GetChildTypes(typed_value.GetType());
+		auto &field_entries = StructVector::GetEntries(typed_value);
+		optional_idx field_idx;
+		for (idx_t i = 0; i < field_types.size(); i++) {
+			if (field_types[i].first.GetIdentifierName() == component.key) {
+				field_idx = i;
+				break;
+			}
+		}
+		if (!field_idx.IsValid()) {
+			return false;
+		}
+		node = field_entries[field_idx.GetIndex()];
+	}
+	// the leaf is a primitive, or a primitive 'typed_value' next to an 'untyped_value_index'
+	auto &leaf_type = node.get().GetType();
+	if (leaf_type.id() == LogicalTypeId::STRUCT) {
+		auto &leaf_children = StructType::GetChildTypes(leaf_type);
+		if (leaf_children.empty() || leaf_children[0].first.GetIdentifierName() != "typed_value" ||
+		    leaf_children[0].second.IsNested()) {
+			return false;
+		}
+	} else if (leaf_type.IsNested()) {
+		return false;
+	}
+	child_list_t<LogicalType> shredded_children;
+	shredded_children.emplace_back("unshredded", unshredded.GetType());
+	shredded_children.emplace_back("shredded", leaf_type);
+	Vector shredded_vector(LogicalType::STRUCT(std::move(shredded_children)), count);
+	auto &shredded_entries = StructVector::GetEntries(shredded_vector);
+	shredded_entries[0].Reference(unshredded);
+	shredded_entries[1].Reference(node.get());
+	FlatVector::SetSize(shredded_vector, count_t(count));
+	result.Shred(shredded_vector, count);
+	return true;
+}
+
 static bool TryFromShreddedExtract(const Vector &variant_vec, const vector<VariantPathComponent> &components,
                                    Vector &result, idx_t count) {
 	if (variant_vec.GetVectorType() != VectorType::SHREDDED_VECTOR) {
@@ -149,8 +228,7 @@ static bool TryFromShreddedExtract(const Vector &variant_vec, const vector<Varia
 		return false;
 	}
 	if (!ShreddedVector::IsFullyShredded(variant_vec)) {
-		// input vector is not fully shredded
-		return false;
+		return TryPartiallyShreddedExtract(variant_vec, components, result, count);
 	}
 	auto &shredded_vec = ShreddedVector::GetShreddedVector(variant_vec);
 	return TryShreddedExtractRecursive(shredded_vec, components, result, count);
