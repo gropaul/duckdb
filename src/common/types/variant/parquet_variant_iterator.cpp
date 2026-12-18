@@ -395,12 +395,31 @@ const VariantMetadata &ParquetVariantIterator::GetMetadata() const {
 		const auto &blob = metadata_entry.GetValue();
 		// consecutive rows mostly share their metadata: only parse it again when the bytes differ
 		if (!cache_metadata) {
-			current_metadata = make_uniq<VariantMetadata>(blob);
-		} else if (!current_metadata || blob.GetSize() != parsed_metadata.size() ||
-		           memcmp(blob.GetData(), parsed_metadata.data(), blob.GetSize()) != 0) {
-			parsed_metadata.assign(blob.GetData(), blob.GetSize());
-			current_metadata = make_uniq<VariantMetadata>(
-			    string_t(parsed_metadata.data(), NumericCast<uint32_t>(parsed_metadata.size())));
+			owned_metadata = make_uniq<VariantMetadata>(blob);
+			current_metadata = owned_metadata.get();
+		} else {
+			// rows mostly share their metadata with one of the last few rows: only parse metadata not seen recently
+			current_metadata = nullptr;
+			for (auto &entry : metadata_cache) {
+				if (entry.bytes->size() == blob.GetSize() &&
+				    memcmp(entry.bytes->data(), blob.GetData(), blob.GetSize()) == 0) {
+					current_metadata = entry.metadata.get();
+					break;
+				}
+			}
+			if (!current_metadata) {
+				static constexpr idx_t METADATA_CACHE_SIZE = 8;
+				if (metadata_cache.size() == METADATA_CACHE_SIZE) {
+					metadata_cache.erase(metadata_cache.begin());
+				}
+				metadata_cache.emplace_back();
+				auto &entry = metadata_cache.back();
+				// the metadata points into the bytes, which stay at their heap address
+				entry.bytes = make_uniq<string>(blob.GetData(), blob.GetSize());
+				entry.metadata = make_uniq<VariantMetadata>(
+				    string_t(entry.bytes->data(), NumericCast<uint32_t>(entry.bytes->size())));
+				current_metadata = entry.metadata.get();
+			}
 		}
 		metadata_checked = true;
 	}

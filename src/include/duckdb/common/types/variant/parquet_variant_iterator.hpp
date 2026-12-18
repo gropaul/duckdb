@@ -238,9 +238,15 @@ private:
 	VectorIterator<string_t> metadata;
 
 	idx_t current_row = 0;
-	mutable unique_ptr<VariantMetadata> current_metadata;
-	//! The bytes 'current_metadata' was parsed from (it points into them)
-	mutable string parsed_metadata;
+	struct MetadataCacheEntry {
+		unique_ptr<string> bytes;
+		unique_ptr<VariantMetadata> metadata;
+	};
+	//! The metadata of the current row, owned by 'owned_metadata' or by 'metadata_cache'
+	mutable optional_ptr<VariantMetadata> current_metadata;
+	mutable unique_ptr<VariantMetadata> owned_metadata;
+	//! The recently parsed metadata, with the bytes it points into
+	mutable vector<MetadataCacheEntry> metadata_cache;
 	//! Whether 'current_metadata' belongs to 'current_row'
 	mutable bool metadata_checked = false;
 	//! Whether rows with the same metadata bytes share the parsed metadata (not in the binary-only mode, where the
