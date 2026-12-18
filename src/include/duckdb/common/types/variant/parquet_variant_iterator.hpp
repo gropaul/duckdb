@@ -239,6 +239,13 @@ private:
 
 	idx_t current_row = 0;
 	mutable unique_ptr<VariantMetadata> current_metadata;
+	//! The bytes 'current_metadata' was parsed from (it points into them)
+	mutable string parsed_metadata;
+	//! Whether 'current_metadata' belongs to 'current_row'
+	mutable bool metadata_checked = false;
+	//! Whether rows with the same metadata bytes share the parsed metadata (not in the binary-only mode, where the
+	//! value is located right after the metadata of the row)
+	bool cache_metadata = false;
 };
 
 //! Convert a Parquet VARIANT (metadata + group) into DuckDB's SHREDDED VARIANT format: the Parquet

@@ -373,7 +373,8 @@ void ShreddedGroupView::Build(Vector &group) {
 //===--------------------------------------------------------------------===//
 // ParquetVariantIterator
 //===--------------------------------------------------------------------===//
-ParquetVariantIterator::ParquetVariantIterator(Vector &metadata_vec, Vector &group) : metadata(metadata_vec) {
+ParquetVariantIterator::ParquetVariantIterator(Vector &metadata_vec, Vector &group)
+    : metadata(metadata_vec), cache_metadata(true) {
 	root_view.Build(group);
 }
 
@@ -382,16 +383,26 @@ ParquetVariantIterator::ParquetVariantIterator(Vector &metadata_vec) : metadata(
 
 void ParquetVariantIterator::BeginRow(idx_t row) {
 	current_row = row;
-	current_metadata.reset();
+	metadata_checked = false;
 }
 
 const VariantMetadata &ParquetVariantIterator::GetMetadata() const {
-	if (!current_metadata) {
+	if (!metadata_checked) {
 		auto metadata_entry = metadata[current_row];
 		if (!metadata_entry.IsValid()) {
 			throw DataCorruptionException("VARIANT metadata cannot be NULL");
 		}
-		current_metadata = make_uniq<VariantMetadata>(metadata_entry.GetValue());
+		const auto &blob = metadata_entry.GetValue();
+		// consecutive rows mostly share their metadata: only parse it again when the bytes differ
+		if (!cache_metadata) {
+			current_metadata = make_uniq<VariantMetadata>(blob);
+		} else if (!current_metadata || blob.GetSize() != parsed_metadata.size() ||
+		           memcmp(blob.GetData(), parsed_metadata.data(), blob.GetSize()) != 0) {
+			parsed_metadata.assign(blob.GetData(), blob.GetSize());
+			current_metadata = make_uniq<VariantMetadata>(
+			    string_t(parsed_metadata.data(), NumericCast<uint32_t>(parsed_metadata.size())));
+		}
+		metadata_checked = true;
 	}
 	return *current_metadata;
 }
