@@ -61,6 +61,12 @@ static bool TryDecodeInteger(UnifiedVariantVectorData &variant, idx_t row, uint3
 }
 
 template <class T>
+static bool IntegerFits(const hugeint_t &value) {
+	T result;
+	return Hugeint::TryCast<T>(value, result);
+}
+
+template <class T>
 static void WriteShreddedInteger(UnifiedVariantVectorData &variant, Vector &result, const SelectionVector &sel,
                                  const SelectionVector &value_index_sel, const SelectionVector &result_sel,
                                  idx_t count) {
@@ -264,10 +270,14 @@ void VariantShredding::WriteTypedObjectValues(UnifiedVariantVectorData &variant,
 
 	//! One pass over the children of every object, collecting the children whose key is a shredded field
 	vector<idx_t> field_offsets(field_count + 1, 0);
-	vector<idx_t> last_input_per_field(field_count, DConstants::INVALID_INDEX);
-	vector<idx_t> match_fields;
-	vector<idx_t> match_inputs;
-	vector<uint32_t> match_values_indexes;
+	vector<idx_t> last_row_per_field(field_count, DConstants::INVALID_INDEX);
+	struct FieldMatch {
+		idx_t field;
+		//! The index into the shredded rows of this object
+		idx_t shredded_row;
+		uint32_t values_index;
+	};
+	vector<FieldMatch> matches;
 	for (idx_t i = 0; i < count; i++) {
 		auto row = sel[i];
 		//! When we're shredding an object, the top-level struct of it should always be valid
@@ -283,15 +293,13 @@ void VariantShredding::WriteTypedObjectValues(UnifiedVariantVectorData &variant,
 				continue;
 			}
 			auto field = field_idx.GetIndex();
-			if (last_input_per_field[field] == i) {
+			if (last_row_per_field[field] == i) {
 				//! Duplicate key, the first occurrence wins
 				continue;
 			}
-			last_input_per_field[field] = i;
+			last_row_per_field[field] = i;
 			field_offsets[field + 1]++;
-			match_fields.push_back(field);
-			match_inputs.push_back(i);
-			match_values_indexes.push_back(variant.GetValuesIndex(row, children_index));
+			matches.push_back({field, i, variant.GetValuesIndex(row, children_index)});
 		}
 	}
 	for (idx_t field = 0; field < field_count; field++) {
@@ -303,15 +311,14 @@ void VariantShredding::WriteTypedObjectValues(UnifiedVariantVectorData &variant,
 	SelectionVector child_row_sel(match_count);
 	SelectionVector child_values_indexes(match_count);
 	SelectionVector child_result_sel(match_count);
-	vector<idx_t> child_inputs(match_count);
+	vector<idx_t> child_shredded_rows(match_count);
 	auto write_offsets = field_offsets;
-	for (idx_t match = 0; match < match_count; match++) {
-		auto input = match_inputs[match];
-		auto pos = write_offsets[match_fields[match]]++;
-		child_row_sel[pos] = sel[input];
-		child_values_indexes[pos] = match_values_indexes[match];
-		child_result_sel[pos] = result_sel[input];
-		child_inputs[pos] = input;
+	for (auto &match : matches) {
+		auto pos = write_offsets[match.field]++;
+		child_row_sel[pos] = sel[match.shredded_row];
+		child_values_indexes[pos] = match.values_index;
+		child_result_sel[pos] = result_sel[match.shredded_row];
+		child_shredded_rows[pos] = match.shredded_row;
 	}
 
 	bool result_rows_are_prefix = true;
@@ -367,7 +374,7 @@ void VariantShredding::WriteTypedObjectValues(UnifiedVariantVectorData &variant,
 			} else {
 				idx_t found_idx = 0;
 				for (idx_t i = 0; i < count; i++) {
-					if (found_idx < found_count && child_inputs[field_start + found_idx] == i) {
+					if (found_idx < found_count && child_shredded_rows[field_start + found_idx] == i) {
 						found_idx++;
 						continue;
 					}
@@ -478,7 +485,8 @@ bool VariantShreddingState::ValueIsShredded(UnifiedVariantVectorData &variant, i
 	if (!GetVariantTypes().count(type_id)) {
 		return false;
 	}
-	if (type.IsIntegral() && type.InternalType() != PhysicalType::INT128 && type.InternalType() != PhysicalType::UINT128) {
+	if (type.IsIntegral() && type.InternalType() != PhysicalType::INT128 &&
+	    type.InternalType() != PhysicalType::UINT128) {
 		// an integer of another width is shredded if its value fits the shredded type
 		hugeint_t value;
 		if (!TryDecodeInteger(variant, row, values_index, type_id, value)) {
@@ -486,13 +494,13 @@ bool VariantShreddingState::ValueIsShredded(UnifiedVariantVectorData &variant, i
 		}
 		switch (type.id()) {
 		case LogicalTypeId::TINYINT:
-			return value >= NumericLimits<int8_t>::Minimum() && value <= NumericLimits<int8_t>::Maximum();
+			return IntegerFits<int8_t>(value);
 		case LogicalTypeId::SMALLINT:
-			return value >= NumericLimits<int16_t>::Minimum() && value <= NumericLimits<int16_t>::Maximum();
+			return IntegerFits<int16_t>(value);
 		case LogicalTypeId::INTEGER:
-			return value >= NumericLimits<int32_t>::Minimum() && value <= NumericLimits<int32_t>::Maximum();
+			return IntegerFits<int32_t>(value);
 		case LogicalTypeId::BIGINT:
-			return value >= NumericLimits<int64_t>::Minimum() && value <= NumericLimits<int64_t>::Maximum();
+			return IntegerFits<int64_t>(value);
 		default:
 			// the unsigned types only accept their own variant type
 			return true;

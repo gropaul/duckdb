@@ -83,8 +83,8 @@ struct VariantComparatorFun {
 	static constexpr const char *Categories = "variant";
 
 	static ScalarFunction GetFunction();
-	//! Writes the comparator key of the first count rows of input into result (BLOB)
-	static void CreateKeys(const Vector &input, idx_t count, Vector &result);
+	//! The comparator key (BLOB) of a VARIANT value
+	static Value CreateKey(const Value &variant);
 };
 
 struct VariantTypeFun {

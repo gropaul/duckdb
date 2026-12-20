@@ -238,19 +238,19 @@ private:
 	VectorIterator<string_t> metadata;
 
 	idx_t current_row = 0;
+	//! The parsed metadata of 'blob' from the cache, parsing and caching it if it is not there
+	const VariantMetadata &CachedMetadata(const string_t &blob) const;
+
 	struct MetadataCacheEntry {
 		unique_ptr<string> bytes;
 		unique_ptr<VariantMetadata> metadata;
 	};
-	//! The metadata of the current row, owned by 'owned_metadata' or by 'metadata_cache'
-	mutable optional_ptr<VariantMetadata> current_metadata;
+	//! The metadata of the current row (nullptr until parsed), owned by 'owned_metadata' or 'metadata_cache'
+	mutable optional_ptr<const VariantMetadata> current_metadata;
 	mutable unique_ptr<VariantMetadata> owned_metadata;
 	//! The recently parsed metadata, with the bytes it points into
 	mutable vector<MetadataCacheEntry> metadata_cache;
-	//! Whether 'current_metadata' belongs to 'current_row'
-	mutable bool metadata_checked = false;
-	//! Whether rows with the same metadata bytes share the parsed metadata (not in the binary-only mode, where the
-	//! value is located right after the metadata of the row)
+	//! Off in binary-only mode, where the value follows the metadata bytes of its row
 	bool cache_metadata = false;
 };
 

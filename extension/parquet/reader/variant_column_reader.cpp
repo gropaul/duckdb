@@ -38,12 +38,12 @@ class ClientContext;
 class ParquetReader;
 class ThriftFileTransport;
 
-static vector<VariantPathComponent> GetVariantExtractPath(const ColumnIndex &index) {
+vector<VariantPathComponent> VariantColumnReader::GetExtractPath(const struct ColumnIndex &index) {
 	vector<VariantPathComponent> result;
 	if (!index.IsPushdownExtract()) {
 		return result;
 	}
-	reference<const ColumnIndex> current(index.GetChildIndex(0));
+	reference<const struct ColumnIndex> current(index.GetChildIndex(0));
 	while (true) {
 		if (current.get().HasPrimaryIndex()) {
 			throw InternalException("VARIANT pushdown extract expected a field name path");
@@ -64,7 +64,7 @@ VariantColumnReader::VariantColumnReader(ClientContext &context, const ParquetRe
                                          const ParquetColumnSchema &schema,
                                          vector<unique_ptr<ColumnReader>> child_readers_p,
                                          const struct ColumnIndex &index)
-    : ColumnReader(reader, schema), context(context), index(index), extract_path(GetVariantExtractPath(index)),
+    : ColumnReader(reader, schema), context(context), index(index), extract_path(GetExtractPath(index)),
       child_readers(std::move(child_readers_p)) {
 	D_ASSERT(Type().InternalType() == PhysicalType::STRUCT);
 
@@ -149,7 +149,9 @@ void VariantColumnReader::PrepareChunk(DataChunk &chunk, idx_t &capacity, const 
 	}
 }
 
-void VariantColumnReader::DropResiduals(Vector &group, idx_t levels, idx_t count) {
+//! Clears the 'value' of rows whose 'typed_value' is set, for the first 'levels' levels of the shredded path: there the
+//! 'value' is an object residual, which never holds a shredded key
+static void ClearResidualsOfShreddedPath(Vector &group, idx_t levels, idx_t count) {
 	if (levels == 0) {
 		return;
 	}
@@ -174,12 +176,17 @@ void VariantColumnReader::DropResiduals(Vector &group, idx_t levels, idx_t count
 	value.Flatten();
 	auto &typed_validity = FlatVector::Validity(typed_value);
 	auto &value_validity = FlatVector::ValidityMutable(value);
-	for (idx_t i = 0; i < count; i++) {
-		if (typed_validity.RowIsValid(i)) {
-			value_validity.SetInvalid(i);
+	if (typed_validity.CannotHaveNull()) {
+		value_validity.SetAllInvalid(count);
+	} else {
+		value_validity.EnsureWritable();
+		auto value_entries = value_validity.GetData();
+		auto typed_entries = typed_validity.GetData();
+		for (idx_t entry = 0; entry < ValidityMask::EntryCount(count); entry++) {
+			value_entries[entry] &= ~typed_entries[entry];
 		}
 	}
-	DropResiduals(StructVector::GetEntries(typed_value)[0], levels - 1, count);
+	ClearResidualsOfShreddedPath(StructVector::GetEntries(typed_value)[0], levels - 1, count);
 }
 
 idx_t VariantColumnReader::Read(ColumnReaderInput &input, Vector &result) {
@@ -225,8 +232,7 @@ idx_t VariantColumnReader::Read(ColumnReaderInput &input, Vector &result) {
 			    "The shredded Variant column did not contain the same amount of values for 'typed_value' and 'value'");
 		}
 	}
-	// the residual of an object whose typed_value holds the extracted key cannot contain that key
-	DropResiduals(intermediate_group, residual_levels, num_values);
+	ClearResidualsOfShreddedPath(intermediate_group, shredded_path_levels, num_values);
 	// convert the actual columns
 	Convert(metadata_intermediate, intermediate_group, result, num_values);
 	if (index.IsPushdownExtract()) {

@@ -707,9 +707,8 @@ private:
 	ClientContext &context;
 	mutable annotated_mutex lock;
 	ActiveWrites active_writes DUCKDB_GUARDED_BY(lock);
-	//! The next file offset per partition directory: partition values that render to the same directory (e.g.
-	//! 1::VARIANT and '1'::VARIANT) share it, so their files do not overwrite each other
-	case_insensitive_map_t<idx_t> previous_partitions DUCKDB_GUARDED_BY(lock);
+	//! Keyed by directory: partition values rendering to the same directory must not reuse file names
+	case_insensitive_map_t<idx_t> next_file_offset_per_directory DUCKDB_GUARDED_BY(lock);
 	idx_t global_offset DUCKDB_GUARDED_BY(lock) = 0;
 	//! The claimed directory of each partition, and the partition owning each directory
 	vector_of_value_map_t<string> partition_directories DUCKDB_GUARDED_BY(lock);
@@ -2085,7 +2084,7 @@ PartitionWriteManager::ReserveFileState(ReservationLock &reservation_lock, const
 	}
 
 	if (UsePerPartitionFileOffsets(op)) {
-		reservation.offset = previous_partitions[directory]++;
+		reservation.offset = next_file_offset_per_directory[directory]++;
 	} else {
 		reservation.offset = global_offset++;
 	}

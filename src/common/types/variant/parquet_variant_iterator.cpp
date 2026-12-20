@@ -383,45 +383,44 @@ ParquetVariantIterator::ParquetVariantIterator(Vector &metadata_vec) : metadata(
 
 void ParquetVariantIterator::BeginRow(idx_t row) {
 	current_row = row;
-	metadata_checked = false;
+	current_metadata = nullptr;
+}
+
+const VariantMetadata &ParquetVariantIterator::CachedMetadata(const string_t &blob) const {
+	// newest first: consecutive rows mostly share their metadata
+	for (auto it = metadata_cache.rbegin(); it != metadata_cache.rend(); ++it) {
+		auto &bytes = *it->bytes;
+		if (bytes.size() == blob.GetSize() && memcmp(bytes.data(), blob.GetData(), blob.GetSize()) == 0) {
+			return *it->metadata;
+		}
+	}
+	static constexpr idx_t METADATA_CACHE_SIZE = 8;
+	if (metadata_cache.size() == METADATA_CACHE_SIZE) {
+		metadata_cache.erase(metadata_cache.begin());
+	}
+	MetadataCacheEntry entry;
+	// the parsed metadata points into the owned bytes
+	entry.bytes = make_uniq<string>(blob.GetData(), blob.GetSize());
+	entry.metadata =
+	    make_uniq<VariantMetadata>(string_t(entry.bytes->data(), NumericCast<uint32_t>(entry.bytes->size())));
+	metadata_cache.push_back(std::move(entry));
+	return *metadata_cache.back().metadata;
 }
 
 const VariantMetadata &ParquetVariantIterator::GetMetadata() const {
-	if (!metadata_checked) {
-		auto metadata_entry = metadata[current_row];
-		if (!metadata_entry.IsValid()) {
-			throw DataCorruptionException("VARIANT metadata cannot be NULL");
-		}
-		const auto &blob = metadata_entry.GetValue();
-		// consecutive rows mostly share their metadata: only parse it again when the bytes differ
-		if (!cache_metadata) {
-			owned_metadata = make_uniq<VariantMetadata>(blob);
-			current_metadata = owned_metadata.get();
-		} else {
-			// rows mostly share their metadata with one of the last few rows: only parse metadata not seen recently
-			current_metadata = nullptr;
-			for (auto &entry : metadata_cache) {
-				if (entry.bytes->size() == blob.GetSize() &&
-				    memcmp(entry.bytes->data(), blob.GetData(), blob.GetSize()) == 0) {
-					current_metadata = entry.metadata.get();
-					break;
-				}
-			}
-			if (!current_metadata) {
-				static constexpr idx_t METADATA_CACHE_SIZE = 8;
-				if (metadata_cache.size() == METADATA_CACHE_SIZE) {
-					metadata_cache.erase(metadata_cache.begin());
-				}
-				metadata_cache.emplace_back();
-				auto &entry = metadata_cache.back();
-				// the metadata points into the bytes, which stay at their heap address
-				entry.bytes = make_uniq<string>(blob.GetData(), blob.GetSize());
-				entry.metadata = make_uniq<VariantMetadata>(
-				    string_t(entry.bytes->data(), NumericCast<uint32_t>(entry.bytes->size())));
-				current_metadata = entry.metadata.get();
-			}
-		}
-		metadata_checked = true;
+	if (current_metadata) {
+		return *current_metadata;
+	}
+	auto metadata_entry = metadata[current_row];
+	if (!metadata_entry.IsValid()) {
+		throw DataCorruptionException("VARIANT metadata cannot be NULL");
+	}
+	const auto &blob = metadata_entry.GetValue();
+	if (cache_metadata) {
+		current_metadata = CachedMetadata(blob);
+	} else {
+		owned_metadata = make_uniq<VariantMetadata>(blob);
+		current_metadata = owned_metadata.get();
 	}
 	return *current_metadata;
 }

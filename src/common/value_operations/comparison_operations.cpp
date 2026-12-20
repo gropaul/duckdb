@@ -120,18 +120,9 @@ static bool TemplatedBooleanOperation(const Value &left, const Value &right) {
 		return OP::Operation(StringValue::Get(left), StringValue::Get(right));
 	case PhysicalType::STRUCT: {
 		if (left_type.id() == LogicalTypeId::VARIANT) {
-			Vector left_vec(left.type());
-			Vector right_vec(right.type());
-			left_vec.Reference(left, count_t(1));
-			right_vec.Reference(right, count_t(1));
-
-			// compare the variant_comparator keys, which order VARIANT values like SQL comparisons do
-			Vector left_keys(LogicalType::BLOB);
-			Vector right_keys(LogicalType::BLOB);
-			VariantComparatorFun::CreateKeys(left_vec, 1, left_keys);
-			VariantComparatorFun::CreateKeys(right_vec, 1, right_keys);
-			auto left_key = left_keys.GetValue(0);
-			auto right_key = right_keys.GetValue(0);
+			// comparator keys order VARIANT values like SQL comparisons do
+			auto left_key = VariantComparatorFun::CreateKey(left);
+			auto right_key = VariantComparatorFun::CreateKey(right);
 			if (left_key.IsNull() || right_key.IsNull()) {
 				return OP::Operation(left_key.IsNull(), right_key.IsNull());
 			}

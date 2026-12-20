@@ -891,11 +891,10 @@ static unique_ptr<ColumnReader> CreateInt96StructReader(ClientContext &context, 
 	return std::move(result);
 }
 
-//! Copies a VARIANT group schema, keeping in its 'typed_value' only the field groups along 'path'. A level whose key
-//! is not shredded (or whose typed_value is not an object) keeps only its 'value', which then holds the key.
-//! 'pruned_levels' is the number of levels whose 'typed_value' was descended into.
-static ParquetColumnSchema PruneVariantGroup(const ParquetColumnSchema &group, const vector<string> &path, idx_t depth,
-                                             idx_t &pruned_levels) {
+//! Copies a VARIANT group schema, keeping in 'typed_value' only the fields along 'path'; a level whose key is not
+//! shredded keeps only its 'value'. 'shredded_levels' counts the levels read through 'typed_value'.
+static ParquetColumnSchema PruneVariantGroup(const ParquetColumnSchema &group, const vector<VariantPathComponent> &path,
+                                             idx_t depth, idx_t &shredded_levels) {
 	ParquetColumnSchema result(group);
 	if (depth >= path.size()) {
 		return result;
@@ -907,7 +906,7 @@ static ParquetColumnSchema PruneVariantGroup(const ParquetColumnSchema &group, c
 	auto &typed_value = group.GetChildByIndex(typed_value_index.GetIndex());
 	optional_idx field_index;
 	if (StructType::IsStruct(typed_value.type)) {
-		field_index = typed_value.GetChildIndexByName(path[depth]);
+		field_index = typed_value.GetChildIndexByName(path[depth].key);
 	}
 	if (!field_index.IsValid()) {
 		if (!group.GetChildIndexByName("value").IsValid()) {
@@ -916,11 +915,11 @@ static ParquetColumnSchema PruneVariantGroup(const ParquetColumnSchema &group, c
 		}
 		result.children.erase(result.children.begin() + NumericCast<int64_t>(typed_value_index.GetIndex()));
 	} else {
-		pruned_levels = depth + 1;
+		shredded_levels = depth + 1;
 		auto &field = typed_value.GetChildByIndex(field_index.GetIndex());
 		auto &pruned_typed_value = result.children[typed_value_index.GetIndex()];
 		pruned_typed_value.children.clear();
-		pruned_typed_value.children.push_back(PruneVariantGroup(field, path, depth + 1, pruned_levels));
+		pruned_typed_value.children.push_back(PruneVariantGroup(field, path, depth + 1, shredded_levels));
 		child_list_t<LogicalType> typed_children;
 		typed_children.emplace_back(field.name, pruned_typed_value.children[0].type);
 		pruned_typed_value.type = LogicalType::STRUCT(std::move(typed_children));
@@ -1029,19 +1028,11 @@ unique_ptr<ColumnReader> ParquetReader::CreateReaderRecursive(ClientContext &con
 			}
 		}
 		unique_ptr<ParquetColumnSchema> pruned_schema;
-		idx_t pruned_levels = 0;
+		idx_t shredded_path_levels = 0;
 		if (schema.children.size() == 3 && column_id.IsPushdownExtract()) {
 			//! read 'typed_value' only along the extracted path
-			vector<string> path;
-			reference<const ColumnIndex> current(column_id.GetChildIndex(0));
-			while (true) {
-				path.push_back(current.get().GetFieldName());
-				if (!current.get().HasChildren()) {
-					break;
-				}
-				current = current.get().GetChildIndex(0);
-			}
-			pruned_schema = make_uniq<ParquetColumnSchema>(PruneVariantGroup(schema, path, 0, pruned_levels));
+			auto path = VariantColumnReader::GetExtractPath(column_id);
+			pruned_schema = make_uniq<ParquetColumnSchema>(PruneVariantGroup(schema, path, 0, shredded_path_levels));
 		}
 		auto &read_schema = pruned_schema ? *pruned_schema : schema;
 		children.clear();
@@ -1054,7 +1045,7 @@ unique_ptr<ColumnReader> ParquetReader::CreateReaderRecursive(ClientContext &con
 		auto column_reader =
 		    make_uniq<VariantColumnReader>(context, *this, read_schema, std::move(children), column_id);
 		column_reader->owned_schema = std::move(pruned_schema);
-		column_reader->residual_levels = pruned_levels;
+		column_reader->shredded_path_levels = shredded_path_levels;
 
 		if (!column_id.IsPushdownExtract() || column_id.GetScanType().id() == LogicalTypeId::VARIANT) {
 			return std::move(column_reader);

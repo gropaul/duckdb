@@ -1715,16 +1715,13 @@ hash_t Value::Hash() const {
 	if (IsNull()) {
 		return 0;
 	}
+	if (type_.id() == LogicalTypeId::VARIANT) {
+		// VARIANT values that compare equal must hash equal
+		return VariantComparatorFun::CreateKey(*this).Hash();
+	}
 	Vector input(*this, count_t(1));
 	Vector result(LogicalType::HASH, 1);
-	if (type_.id() == LogicalTypeId::VARIANT) {
-		// VARIANT values that compare equal (see ValueOperations) must hash equal
-		Vector keys(LogicalType::BLOB);
-		VariantComparatorFun::CreateKeys(input, 1, keys);
-		VectorOperations::Hash(keys, result, 1);
-	} else {
-		VectorOperations::Hash(input, result);
-	}
+	VectorOperations::Hash(input, result);
 
 	if (result.GetVectorType() == VectorType::CONSTANT_VECTOR) {
 		return *ConstantVector::GetData<hash_t>(result);

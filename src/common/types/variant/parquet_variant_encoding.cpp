@@ -54,14 +54,13 @@ static idx_t CalculateByteLength(idx_t value) {
 	return sizeof(idx_t) - irrelevant_bytes;
 }
 
-//! Per row, the position of every key of the row's dictionary in its sorted, deduplicated metadata dictionary: rows
-//! with the same keys get byte-identical metadata, which dictionary-encodes, and the positions are the field ids
-struct MetadataKeyRanks {
+//! Per row, the field id (position in the sorted, deduplicated metadata dictionary) of every key of the row
+struct MetadataFieldIds {
 	vector<idx_t> row_offsets;
-	vector<uint32_t> ranks;
+	vector<uint32_t> field_ids;
 
-	uint32_t GetRank(idx_t row, idx_t keys_index) const {
-		return ranks[row_offsets[row] + keys_index];
+	uint32_t GetFieldId(idx_t row, idx_t keys_index) const {
+		return field_ids[row_offsets[row] + keys_index];
 	}
 };
 
@@ -85,16 +84,16 @@ static uint8_t EncodeMetadataHeader(idx_t byte_length) {
 }
 
 static void CreateMetadata(UnifiedVariantVectorData &variant, Vector &metadata, idx_t count,
-                           MetadataKeyRanks &key_ranks) {
+                           MetadataFieldIds &field_ids) {
 	//! NOTE: the parquet variant is limited to a max dictionary size of NumericLimits<uint32_t>::Maximum()
 	//! Whereas we can have NumericLimits<uint32_t>::Maximum() *per* string in DuckDB
 	auto metadata_data = FlatVector::GetDataMutable<string_t>(metadata);
-	key_ranks.row_offsets.resize(count + 1);
-	key_ranks.ranks.clear();
+	field_ids.row_offsets.resize(count + 1);
+	field_ids.field_ids.clear();
 	vector<uint32_t> order;
 	vector<uint32_t> unique_keys;
 	for (idx_t row = 0; row < count; row++) {
-		key_ranks.row_offsets[row] = key_ranks.ranks.size();
+		field_ids.row_offsets[row] = field_ids.field_ids.size();
 		idx_t row_key_count = 0;
 		if (variant.RowIsValid(row)) {
 			row_key_count = variant.GetKeysCount(row);
@@ -103,15 +102,17 @@ static void CreateMetadata(UnifiedVariantVectorData &variant, Vector &metadata, 
 		for (uint32_t i = 0; i < row_key_count; i++) {
 			order[i] = i;
 		}
-		std::sort(order.begin(), order.end(),
-		          [&](uint32_t left, uint32_t right) { return variant.GetKey(row, left) < variant.GetKey(row, right); });
-		key_ranks.ranks.resize(key_ranks.row_offsets[row] + row_key_count);
+		std::sort(order.begin(), order.end(), [&](uint32_t left, uint32_t right) {
+			return variant.GetKey(row, left) < variant.GetKey(row, right);
+		});
+		field_ids.field_ids.resize(field_ids.row_offsets[row] + row_key_count);
 		unique_keys.clear();
 		for (auto keys_index : order) {
 			if (unique_keys.empty() || !(variant.GetKey(row, unique_keys.back()) == variant.GetKey(row, keys_index))) {
 				unique_keys.push_back(keys_index);
 			}
-			key_ranks.ranks[key_ranks.row_offsets[row] + keys_index] = NumericCast<uint32_t>(unique_keys.size() - 1);
+			field_ids.field_ids[field_ids.row_offsets[row] + keys_index] =
+			    NumericCast<uint32_t>(unique_keys.size() - 1);
 		}
 		uint64_t dictionary_count = unique_keys.size();
 		idx_t dictionary_size = 0;
@@ -149,7 +150,7 @@ static void CreateMetadata(UnifiedVariantVectorData &variant, Vector &metadata, 
 		D_ASSERT(offset_ptr + (NumericCast<idx_t>(dictionary_count + 1) * byte_length) == string_ptr);
 		D_ASSERT(string_ptr + total_offset == metadata_blob_data + total_length);
 		metadata_blob.SetSizeAndFinalize(NumericCast<uint32_t>(total_length), total_length);
-		key_ranks.row_offsets[row + 1] = key_ranks.ranks.size();
+		field_ids.row_offsets[row + 1] = field_ids.field_ids.size();
 
 #ifdef DEBUG
 		auto decoded_metadata = VariantMetadata(metadata_blob);
@@ -179,8 +180,9 @@ static unordered_set<VariantLogicalType> GetVariantType(const LogicalType &type)
 	case LogicalTypeId::INTEGER:
 	case LogicalTypeId::BIGINT:
 		//! integers of any width are one exact numeric type in the Parquet Variant, values that fit are shredded
-		return {VariantLogicalType::INT8,   VariantLogicalType::INT16,  VariantLogicalType::INT32,  VariantLogicalType::INT64,
-		        VariantLogicalType::UINT8,  VariantLogicalType::UINT16, VariantLogicalType::UINT32, VariantLogicalType::UINT64};
+		return {VariantLogicalType::INT8,   VariantLogicalType::INT16, VariantLogicalType::INT32,
+		        VariantLogicalType::INT64,  VariantLogicalType::UINT8, VariantLogicalType::UINT16,
+		        VariantLogicalType::UINT32, VariantLogicalType::UINT64};
 	case LogicalTypeId::FLOAT:
 		return {VariantLogicalType::FLOAT};
 	case LogicalTypeId::DOUBLE:
@@ -226,7 +228,7 @@ private:
 };
 
 struct ParquetVariantShredding : public VariantShredding {
-	explicit ParquetVariantShredding(const MetadataKeyRanks &key_ranks) : key_ranks(key_ranks) {
+	explicit ParquetVariantShredding(const MetadataFieldIds &field_ids) : field_ids(field_ids) {
 		// for parquet untyped ("value") comes before typed ("typed_value")
 		untyped_value_index = 0;
 		typed_value_index = 1;
@@ -241,12 +243,13 @@ protected:
 	void WriteMissingFields(Vector &vector, idx_t count) override;
 
 private:
-	const MetadataKeyRanks &key_ranks;
+	const MetadataFieldIds &field_ids;
 };
 
 } // namespace
 
-vector<idx_t> GetChildIndices(const UnifiedVariantVectorData &variant, idx_t row, const VariantNestedData &nested_data,
+vector<idx_t> GetChildIndices(const UnifiedVariantVectorData &variant, const MetadataFieldIds &field_ids, idx_t row,
+                              const VariantNestedData &nested_data,
                               optional_ptr<ParquetVariantShreddingState> shredding_state) {
 	vector<idx_t> child_indices;
 	if (!shredding_state || shredding_state->type.id() != LogicalTypeId::STRUCT) {
@@ -265,12 +268,12 @@ vector<idx_t> GetChildIndices(const UnifiedVariantVectorData &variant, idx_t row
 			child_indices.push_back(i);
 		}
 	}
-	// Object field IDs and offsets must follow UTF-8 field name order, even with an unsorted dictionary.
-	std::sort(child_indices.begin(), child_indices.end(), [&](idx_t left, idx_t right) {
-		auto left_key = variant.GetKeysIndex(row, left + nested_data.children_idx);
-		auto right_key = variant.GetKeysIndex(row, right + nested_data.children_idx);
-		return variant.GetKey(row, left_key) < variant.GetKey(row, right_key);
-	});
+	// object fields follow field name order, which is field id order as the dictionary is sorted
+	auto field_id = [&](idx_t child) {
+		return field_ids.GetFieldId(row, variant.GetKeysIndex(row, child + nested_data.children_idx));
+	};
+	std::sort(child_indices.begin(), child_indices.end(),
+	          [&](idx_t left, idx_t right) { return field_id(left) < field_id(right); });
 	return child_indices;
 }
 
@@ -395,14 +398,13 @@ struct AnalyzeFrame {
 	idx_t next_child = 0;
 	//! The size of the children measured so far
 	idx_t total_offset = 0;
-	uint32_t highest_keys_index = 0;
+	uint32_t highest_field_id = 0;
 };
 
 //! The caller keeps 'stack' across rows, so its capacity is reused
-static idx_t AnalyzeValueData(const UnifiedVariantVectorData &variant, const MetadataKeyRanks &key_ranks, idx_t row,
+static idx_t AnalyzeValueData(const UnifiedVariantVectorData &variant, const MetadataFieldIds &field_ids, idx_t row,
                               uint32_t values_index, vector<uint32_t> &offsets,
-                              optional_ptr<ParquetVariantShreddingState> shredding_state,
-                              vector<AnalyzeFrame> &stack) {
+                              optional_ptr<ParquetVariantShreddingState> shredding_state, vector<AnalyzeFrame> &stack) {
 	stack.clear();
 	auto current = values_index;
 	for (;;) {
@@ -417,8 +419,8 @@ static idx_t AnalyzeValueData(const UnifiedVariantVectorData &variant, const Met
 			frame.nested_data = VariantUtils::DecodeNestedData(variant, row, current);
 			if (type_id == VariantLogicalType::OBJECT) {
 				//! The shredding state only applies to the root
-				frame.child_indices =
-				    GetChildIndices(variant, row, frame.nested_data, stack.empty() ? shredding_state : nullptr);
+				frame.child_indices = GetChildIndices(variant, field_ids, row, frame.nested_data,
+				                                      stack.empty() ? shredding_state : nullptr);
 				if (frame.nested_data.child_count && frame.child_indices.empty()) {
 					//! All fields of the object are shredded, omit the object entirely
 					D_ASSERT(stack.empty());
@@ -447,8 +449,8 @@ static idx_t AnalyzeValueData(const UnifiedVariantVectorData &variant, const Met
 				auto child_position = child + frame.nested_data.children_idx;
 				offsets[frame.offset_start + frame.next_child] = NumericCast<uint32_t>(frame.total_offset);
 				if (frame.type_id == VariantLogicalType::OBJECT) {
-					frame.highest_keys_index =
-					    MaxValue(frame.highest_keys_index, key_ranks.GetRank(row, variant.GetKeysIndex(row, child_position)));
+					frame.highest_field_id = MaxValue(
+					    frame.highest_field_id, field_ids.GetFieldId(row, variant.GetKeysIndex(row, child_position)));
 				}
 				current = variant.GetValuesIndex(row, child_position);
 				frame.next_child++;
@@ -458,7 +460,7 @@ static idx_t AnalyzeValueData(const UnifiedVariantVectorData &variant, const Met
 			offsets[frame.offset_start + frame.num_elements] = NumericCast<uint32_t>(frame.total_offset);
 			idx_t field_id_size = 0;
 			if (frame.type_id == VariantLogicalType::OBJECT) {
-				field_id_size = CalculateByteLength(frame.highest_keys_index);
+				field_id_size = CalculateByteLength(frame.highest_field_id);
 			}
 			auto field_offset_size = CalculateByteLength(frame.total_offset);
 			auto size = NestedHeaderSize(frame.num_elements, field_id_size, field_offset_size) + frame.total_offset;
@@ -714,16 +716,16 @@ struct WriteFrame {
 
 //! Writes the header of a nested value, the value header, the element count and for an object the field ids, and
 //! leaves the frame ready to write the field offsets and the children
-static WriteFrame WriteNestedHeader(const UnifiedVariantVectorData &variant, const MetadataKeyRanks &key_ranks,
-                                    idx_t row, uint32_t values_index,
-                                    VariantLogicalType type_id, data_ptr_t &value_data, const vector<uint32_t> &offsets,
-                                    idx_t &offset_index, optional_ptr<ParquetVariantShreddingState> shredding_state) {
+static WriteFrame WriteNestedHeader(const UnifiedVariantVectorData &variant, const MetadataFieldIds &field_ids,
+                                    idx_t row, uint32_t values_index, VariantLogicalType type_id,
+                                    data_ptr_t &value_data, const vector<uint32_t> &offsets, idx_t &offset_index,
+                                    optional_ptr<ParquetVariantShreddingState> shredding_state) {
 	WriteFrame frame;
 	frame.type_id = type_id;
 	frame.nested_data = VariantUtils::DecodeNestedData(variant, row, values_index);
 	idx_t field_id_size = 0;
 	if (type_id == VariantLogicalType::OBJECT) {
-		frame.child_indices = GetChildIndices(variant, row, frame.nested_data, shredding_state);
+		frame.child_indices = GetChildIndices(variant, field_ids, row, frame.nested_data, shredding_state);
 		if (frame.nested_data.child_count && frame.child_indices.empty()) {
 			throw InternalException(
 			    "The entire should be omitted, should have been handled by the Analyze step already");
@@ -731,12 +733,12 @@ static WriteFrame WriteNestedHeader(const UnifiedVariantVectorData &variant, con
 		frame.num_elements = frame.child_indices.size();
 
 		//! Determine the 'field_id_size'
-		uint32_t highest_keys_index = 0;
+		uint32_t highest_field_id = 0;
 		for (auto &i : frame.child_indices) {
-			auto keys_index = key_ranks.GetRank(row, variant.GetKeysIndex(row, i + frame.nested_data.children_idx));
-			highest_keys_index = MaxValue(highest_keys_index, keys_index);
+			auto field_id = field_ids.GetFieldId(row, variant.GetKeysIndex(row, i + frame.nested_data.children_idx));
+			highest_field_id = MaxValue(highest_field_id, field_id);
 		}
-		field_id_size = CalculateByteLength(highest_keys_index);
+		field_id_size = CalculateByteLength(highest_field_id);
 	} else {
 		frame.num_elements = frame.nested_data.child_count;
 	}
@@ -787,8 +789,8 @@ static WriteFrame WriteNestedHeader(const UnifiedVariantVectorData &variant, con
 
 	//! Write the 'field_id' entries
 	for (auto &i : frame.child_indices) {
-		auto keys_index = key_ranks.GetRank(row, variant.GetKeysIndex(row, i + frame.nested_data.children_idx));
-		memcpy(value_data, reinterpret_cast<data_ptr_t>(&keys_index), field_id_size);
+		auto field_id = field_ids.GetFieldId(row, variant.GetKeysIndex(row, i + frame.nested_data.children_idx));
+		memcpy(value_data, reinterpret_cast<data_ptr_t>(&field_id), field_id_size);
 		value_data += field_id_size;
 	}
 
@@ -800,10 +802,10 @@ static WriteFrame WriteNestedHeader(const UnifiedVariantVectorData &variant, con
 
 //! The explicit stack replaces recursion, so the nesting depth of a value is not bounded by the thread stack. The
 //! caller keeps it across rows, so its capacity is reused
-static void WriteValueData(const UnifiedVariantVectorData &variant, const MetadataKeyRanks &key_ranks, idx_t row,
-                           uint32_t values_index,
-                           data_ptr_t &value_data, const vector<uint32_t> &offsets, idx_t &offset_index,
-                           optional_ptr<ParquetVariantShreddingState> shredding_state, vector<WriteFrame> &stack) {
+static void WriteValueData(const UnifiedVariantVectorData &variant, const MetadataFieldIds &field_ids, idx_t row,
+                           uint32_t values_index, data_ptr_t &value_data, const vector<uint32_t> &offsets,
+                           idx_t &offset_index, optional_ptr<ParquetVariantShreddingState> shredding_state,
+                           vector<WriteFrame> &stack) {
 	stack.clear();
 	auto current = values_index;
 	auto cursor = value_data;
@@ -815,7 +817,7 @@ static void WriteValueData(const UnifiedVariantVectorData &variant, const Metada
 		}
 		if (type_id == VariantLogicalType::OBJECT || type_id == VariantLogicalType::ARRAY) {
 			//! The shredding state only applies to the root
-			stack.push_back(WriteNestedHeader(variant, key_ranks, row, current, type_id, cursor, offsets, offset_index,
+			stack.push_back(WriteNestedHeader(variant, field_ids, row, current, type_id, cursor, offsets, offset_index,
 			                                  stack.empty() ? shredding_state : nullptr));
 		} else {
 			WritePrimitiveValueData(variant, row, current, cursor, offsets, offset_index);
@@ -858,9 +860,8 @@ static void WriteValueData(const UnifiedVariantVectorData &variant, const Metada
 	}
 }
 
-static void CreateValues(UnifiedVariantVectorData &variant, const MetadataKeyRanks &key_ranks, Vector &value,
-                         optional_ptr<const SelectionVector> sel,
-                         optional_ptr<const SelectionVector> value_index_sel,
+static void CreateValues(UnifiedVariantVectorData &variant, const MetadataFieldIds &field_ids, Vector &value,
+                         optional_ptr<const SelectionVector> sel, optional_ptr<const SelectionVector> value_index_sel,
                          optional_ptr<const SelectionVector> result_sel,
                          optional_ptr<ParquetVariantShreddingState> shredding_state, idx_t count) {
 	auto &validity = FlatVector::ValidityMutable(value);
@@ -868,6 +869,8 @@ static void CreateValues(UnifiedVariantVectorData &variant, const MetadataKeyRan
 
 	vector<AnalyzeFrame> analyze_stack;
 	vector<WriteFrame> write_stack;
+	//! The (relative) offsets of the nested values of a row
+	vector<uint32_t> offsets;
 	for (idx_t i = 0; i < count; i++) {
 		uint32_t value_index = 0;
 		if (value_index_sel) {
@@ -896,11 +899,10 @@ static void CreateValues(UnifiedVariantVectorData &variant, const MetadataKeyRan
 			}
 		}
 
-		//! The (relative) offsets for each value, in the case of nesting
-		vector<uint32_t> offsets;
+		offsets.clear();
 		//! Determine the size of this 'value' blob
 		idx_t blob_length =
-		    AnalyzeValueData(variant, key_ranks, row, value_index, offsets, shredding_state, analyze_stack);
+		    AnalyzeValueData(variant, field_ids, row, value_index, offsets, shredding_state, analyze_stack);
 		if (!blob_length) {
 			//! This is only allowed to happen for a shredded OBJECT, where there are no excess fields to write for the
 			//! OBJECT
@@ -914,7 +916,7 @@ static void CreateValues(UnifiedVariantVectorData &variant, const MetadataKeyRan
 		auto value_blob_data = reinterpret_cast<data_ptr_t>(value_blob.GetDataWriteable());
 
 		idx_t offset_index = 0;
-		WriteValueData(variant, key_ranks, row, value_index, value_blob_data, offsets, offset_index, shredding_state,
+		WriteValueData(variant, field_ids, row, value_index, value_blob_data, offsets, offset_index, shredding_state,
 		               write_stack);
 		D_ASSERT(data_ptr_cast(value_blob.GetDataWriteable() + blob_length) == value_blob_data);
 		value_blob.SetSizeAndFinalize(NumericCast<uint32_t>(blob_length), blob_length);
@@ -953,7 +955,7 @@ void ParquetVariantShredding::WriteVariantValues(UnifiedVariantVectorData &varia
 
 	if (typed_value) {
 		ParquetVariantShreddingState shredding_state(typed_value->GetType(), count);
-		CreateValues(variant, key_ranks, *value, sel, value_index_sel, result_sel, &shredding_state, count);
+		CreateValues(variant, field_ids, *value, sel, value_index_sel, result_sel, &shredding_state, count);
 
 		SelectionVector null_values;
 		if (shredding_state.count) {
@@ -976,7 +978,7 @@ void ParquetVariantShredding::WriteVariantValues(UnifiedVariantVectorData &varia
 			}
 		}
 	} else {
-		CreateValues(variant, key_ranks, *value, sel, value_index_sel, result_sel, nullptr, count);
+		CreateValues(variant, field_ids, *value, sel, value_index_sel, result_sel, nullptr, count);
 	}
 }
 
@@ -997,10 +999,10 @@ void ParquetVariantConversion::ToParquetVariant(const Vector &variant_vec, idx_t
 
 	auto &result_vectors = StructVector::GetEntries(result);
 	auto &metadata = result_vectors[0];
-	MetadataKeyRanks key_ranks;
-	CreateMetadata(variant, metadata, count, key_ranks);
+	MetadataFieldIds field_ids;
+	CreateMetadata(variant, metadata, count, field_ids);
 
-	ParquetVariantShredding shredding(key_ranks);
+	ParquetVariantShredding shredding(field_ids);
 	shredding.WriteVariantValues(variant, result, nullptr, nullptr, nullptr, count);
 }
 

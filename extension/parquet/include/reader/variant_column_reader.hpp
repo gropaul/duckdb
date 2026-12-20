@@ -32,9 +32,8 @@ public:
 	vector<unique_ptr<ColumnReader>> child_readers;
 	//! Optional: the schema pruned to the extracted path, which this reader reads
 	unique_ptr<ParquetColumnSchema> owned_schema;
-	//! The number of levels along the extract path whose 'typed_value' holds the extracted key: their 'value' is
-	//! an object residual that cannot contain it whenever the 'typed_value' is set
-	idx_t residual_levels = 0;
+	//! The number of levels of the extract path read through 'typed_value'
+	idx_t shredded_path_levels = 0;
 
 public:
 	ColumnReader &GetChildReader(idx_t child_idx);
@@ -49,7 +48,8 @@ public:
 	void Skip(idx_t num_values) override;
 	idx_t GroupRowsAvailable() override;
 	void Convert(Vector &metadata, Vector &group, Vector &result, idx_t count);
-	static void DropResiduals(Vector &group, idx_t levels, idx_t count);
+	//! The field names of a pushed down extract, empty if 'index' is not one
+	static vector<VariantPathComponent> GetExtractPath(const struct ColumnIndex &index);
 	void PrepareChunk(DataChunk &chunk, idx_t &capacity, const vector<LogicalType> &types, idx_t count);
 	void GatherColumnChunks(unordered_set<idx_t> &column_chunks) override;
 	void RegisterPrefetch(ThriftFileTransport &transport, bool allow_merge) override;

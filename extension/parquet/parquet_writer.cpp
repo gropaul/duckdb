@@ -719,26 +719,23 @@ void ParquetWriter::PrepareRowGroup(ColumnDataCollection &raw_buffer, PreparedRo
 		InitializePreprocessing(transform_data);
 		transformed = transform_data->ApplyTransform(raw_buffer);
 	}
-	vector<pair<reference<ColumnDataCollection>, column_t>> column_sources;
-	column_t transformed_idx = 0;
+	// the writer columns read from each collection, in column order
+	vector<idx_t> raw_columns;
+	vector<idx_t> transformed_columns;
 	for (idx_t col_idx = 0; col_idx < column_writers.size(); col_idx++) {
-		if (transformed && column_writers[col_idx]->HasTransform()) {
-			column_sources.emplace_back(*transformed, transformed_idx++);
-		} else {
-			column_sources.emplace_back(raw_buffer, col_idx);
-		}
+		auto &columns = transformed && column_writers[col_idx]->HasTransform() ? transformed_columns : raw_columns;
+		columns.push_back(col_idx);
 	}
-	auto &buffer = raw_buffer;
 
 	// We write 8 columns at a time so that iterating over ColumnDataCollection is more efficient
 	static constexpr idx_t COLUMNS_PER_PASS = 8;
 
 	// We want these to be buffer-managed
-	D_ASSERT(buffer.GetAllocatorType() == ColumnDataAllocatorType::BUFFER_MANAGER_ALLOCATOR);
+	D_ASSERT(raw_buffer.GetAllocatorType() == ColumnDataAllocatorType::BUFFER_MANAGER_ALLOCATOR);
 
 	// set up a new row group for this chunk collection
 	auto &row_group = result.row_group;
-	row_group.num_rows = NumericCast<int64_t>(buffer.Count());
+	row_group.num_rows = NumericCast<int64_t>(raw_buffer.Count());
 	row_group.__isset.file_offset = true;
 
 	InitializeSchemaElements();
@@ -753,77 +750,62 @@ void ParquetWriter::PrepareRowGroup(ColumnDataCollection &raw_buffer, PreparedRo
 	for (auto &column_writer : column_writers) {
 		column_states.push_back(column_writer->InitializeWriteState(row_group));
 	}
-	// group the columns by the collection they are read from, then write them in passes of COLUMNS_PER_PASS
-	vector<vector<idx_t>> passes;
-	for (auto source : {&raw_buffer, transformed.get()}) {
-		if (!source) {
-			continue;
-		}
-		for (idx_t col_idx = 0; col_idx < column_writers.size(); col_idx++) {
-			if (&column_sources[col_idx].first.get() != source) {
-				continue;
-			}
-			if (passes.empty() || passes.back().size() == COLUMNS_PER_PASS ||
-			    &column_sources[passes.back()[0]].first.get() != source) {
-				passes.emplace_back();
-			}
-			passes.back().push_back(col_idx);
-		}
-	}
-	D_ASSERT(buffer.ColumnCount() == column_writers.size());
-	for (auto &pass : passes) {
-		auto &pass_buffer = column_sources[pass[0]].first.get();
-		const auto next = pass.size();
-		vector<column_t> column_ids;
-		vector<reference<ColumnWriter>> col_writers;
-		vector<unique_ptr<ColumnWriterState>> write_states;
-		for (idx_t i = 0; i < next; i++) {
-			column_ids.emplace_back(column_sources[pass[i]].second);
-			col_writers.emplace_back(*column_writers[pass[i]]);
-			write_states.push_back(std::move(column_states[pass[i]]));
-		}
-
-		for (auto &chunk : pass_buffer.Chunks(column_ids)) {
+	// write the columns of each collection in passes of COLUMNS_PER_PASS
+	D_ASSERT(raw_buffer.ColumnCount() == column_writers.size());
+	for (auto &source : {make_pair(&raw_buffer, &raw_columns), make_pair(transformed.get(), &transformed_columns)}) {
+		auto &columns = *source.second;
+		for (idx_t pass_start = 0; pass_start < columns.size(); pass_start += COLUMNS_PER_PASS) {
+			const auto next = MinValue<idx_t>(columns.size() - pass_start, COLUMNS_PER_PASS);
+			auto &pass_buffer = *source.first;
+			vector<column_t> column_ids;
+			vector<reference<ColumnWriter>> col_writers;
+			vector<reference<ColumnWriterState>> write_states;
 			for (idx_t i = 0; i < next; i++) {
-				if (col_writers[i].get().HasAnalyze()) {
-					col_writers[i].get().Analyze(*write_states[i], nullptr, chunk.data[i], chunk.size());
+				auto col_idx = columns[pass_start + i];
+				// the transform collection holds only the transformed columns
+				column_ids.emplace_back(&pass_buffer == &raw_buffer ? col_idx : pass_start + i);
+				col_writers.emplace_back(*column_writers[col_idx]);
+				write_states.emplace_back(*column_states[col_idx]);
+			}
+
+			for (auto &chunk : pass_buffer.Chunks(column_ids)) {
+				for (idx_t i = 0; i < next; i++) {
+					if (col_writers[i].get().HasAnalyze()) {
+						col_writers[i].get().Analyze(write_states[i], nullptr, chunk.data[i], chunk.size());
+					}
 				}
 			}
-		}
 
-		for (idx_t i = 0; i < next; i++) {
-			if (col_writers[i].get().HasAnalyze()) {
-				col_writers[i].get().FinalizeAnalyze(*write_states[i]);
-			}
-		}
-
-		// Reserving these once at the start really pays off
-		for (auto &write_state : write_states) {
-			write_state->definition_levels.reserve(buffer.Count());
-		}
-
-		for (auto &chunk : pass_buffer.Chunks({column_ids})) {
 			for (idx_t i = 0; i < next; i++) {
-				col_writers[i].get().Prepare(*write_states[i], nullptr, chunk.data[i], chunk.size(), true);
+				if (col_writers[i].get().HasAnalyze()) {
+					col_writers[i].get().FinalizeAnalyze(write_states[i]);
+				}
 			}
-		}
 
-		for (idx_t i = 0; i < next; i++) {
-			col_writers[i].get().BeginWrite(*write_states[i]);
-		}
+			// Reserving these once at the start really pays off
+			for (auto &write_state : write_states) {
+				write_state.get().definition_levels.reserve(raw_buffer.Count());
+			}
 
-		for (auto &chunk : pass_buffer.Chunks({column_ids})) {
+			for (auto &chunk : pass_buffer.Chunks({column_ids})) {
+				for (idx_t i = 0; i < next; i++) {
+					col_writers[i].get().Prepare(write_states[i], nullptr, chunk.data[i], chunk.size(), true);
+				}
+			}
+
 			for (idx_t i = 0; i < next; i++) {
-				col_writers[i].get().Write(*write_states[i], chunk.data[i], chunk.size());
+				col_writers[i].get().BeginWrite(write_states[i]);
 			}
-		}
 
-		for (idx_t i = 0; i < next; i++) {
-			col_writers[i].get().PrepareWrite(*write_states[i]);
-		}
+			for (auto &chunk : pass_buffer.Chunks({column_ids})) {
+				for (idx_t i = 0; i < next; i++) {
+					col_writers[i].get().Write(write_states[i], chunk.data[i], chunk.size());
+				}
+			}
 
-		for (idx_t i = 0; i < next; i++) {
-			column_states[pass[i]] = std::move(write_states[i]);
+			for (idx_t i = 0; i < next; i++) {
+				col_writers[i].get().PrepareWrite(write_states[i]);
+			}
 		}
 	}
 	for (auto &column_state : column_states) {

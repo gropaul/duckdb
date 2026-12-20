@@ -350,8 +350,12 @@ unique_ptr<BaseStatistics> VariantComparatorStats(ClientContext &context, Functi
 
 } // namespace
 
-void VariantComparatorFun::CreateKeys(const Vector &input, idx_t count, Vector &result) {
-	CreateVariantComparator(input, count, result);
+Value VariantComparatorFun::CreateKey(const Value &variant) {
+	Vector input(variant.type());
+	input.Reference(variant, count_t(1));
+	Vector key(LogicalType::BLOB);
+	CreateVariantComparator(input, 1, key);
+	return key.GetValue(0);
 }
 
 ScalarFunction VariantComparatorFun::GetFunction() {

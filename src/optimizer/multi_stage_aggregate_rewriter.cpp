@@ -720,11 +720,8 @@ bool MultiStageAggregateRewriter::TryRewrite(unique_ptr<LogicalOperator> &op) {
 		return false;
 	}
 
-	if (aggr.expressions.size() > 1) {
-		AggregateRewriteHelper::StageAggregateInputs(optimizer, aggr, op->children[0]);
-	} else {
-		AggregateRewriteHelper::StageVolatileAggregateInputs(optimizer, aggr, op->children[0]);
-	}
+	// with several aggregates, nested-derived inputs are shared so the scan only reads what they extract
+	AggregateRewriteHelper::StageAggregateInputs(optimizer, aggr, op->children[0], aggr.expressions.size() > 1);
 
 	vector<DistinctAggregateSet> distinct_sets;
 	vector<AggregateRewriteSet> rewrite_sets;

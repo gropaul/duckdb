@@ -284,8 +284,7 @@ bool VariantStats::IsShredded(const BaseStatistics &stats, const ColumnIndex &in
 
 	reference<const BaseStatistics> shredded_stats(VariantStats::GetShreddedStats(stats));
 	reference<const ColumnIndex> path_iter(index);
-	// only the extracted field has to be fully shredded: an object is always stored in the typed_value of a
-	// shredded object, so a row without one along the path extracts NULL
+	// objects always live in typed_value, so only the extracted field must be fully shredded
 	while (path_iter.get().HasChildren()) {
 		auto &current = path_iter.get();
 		auto &child = current.GetChildIndexes()[0];
@@ -816,8 +815,7 @@ unique_ptr<BaseStatistics> VariantStats::PushdownExtract(const BaseStatistics &s
 		return nullptr;
 	}
 
-	// only the extracted field has to be fully shredded: an object is always stored in the typed_value of a
-	// shredded object, so a row without one along the path extracts NULL
+	// objects always live in typed_value, so only the extracted field must be fully shredded
 	optional_ptr<const BaseStatistics> res(VariantStats::GetShreddedStats(stats));
 	reference<const StorageIndex> index_iter(index);
 	while (true) {
@@ -843,28 +841,23 @@ unique_ptr<BaseStatistics> VariantStats::PushdownExtract(const BaseStatistics &s
 	auto &typed_value_stats = GetTypedStats(shredded_child_stats);
 	auto &last_index = index_iter.get();
 	auto &child_type = typed_value_stats.type;
+	unique_ptr<BaseStatistics> result;
 	if (!last_index.HasType() || last_index.GetType().id() == LogicalTypeId::VARIANT) {
 		//! Return the variant stats, not the 'typed_value' (non-variant) stats, since there's no cast pushed down
-		auto wrapped = WrapExtractedFieldAsVariant(stats, shredded_child_stats);
-		wrapped->SetHasNull();
-		return wrapped;
-	}
-	if (!VariantShreddedStats::IsFullyShredded(shredded_child_stats)) {
+		result = WrapExtractedFieldAsVariant(stats, shredded_child_stats);
+	} else if (!VariantShreddedStats::IsFullyShredded(shredded_child_stats)) {
 		//! Not all data is shredded, so there are values in the column that are not of the shredded type
 		return nullptr;
-	}
-
-	auto &cast_type = last_index.GetType();
-	if (child_type != cast_type) {
+	} else if (child_type != last_index.GetType()) {
 		//! FIXME: support try_cast
-		auto cast_stats = CastStatistics::TryPropagate(typed_value_stats, child_type, cast_type);
-		if (cast_stats) {
-			cast_stats->SetHasNull();
-		}
-		return cast_stats;
+		result = CastStatistics::TryPropagate(typed_value_stats, child_type, last_index.GetType());
+	} else {
+		result = typed_value_stats.ToUnique();
 	}
-	auto result = typed_value_stats.ToUnique();
-	result->SetHasNull();
+	if (result) {
+		// rows without the field extract NULL
+		result->SetHasNull();
+	}
 	return result;
 }
 
