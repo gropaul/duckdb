@@ -1235,7 +1235,8 @@ void RemoveUnusedColumns::CheckPushdownExtract(LogicalOperator &op) {
 				continue;
 			}
 			auto logical_column_index = LogicalIndex(column_id.GetPrimaryIndex());
-			if (!get.function.supports_pushdown_extract || get.function.statistics) {
+			if (!get.function.supports_pushdown_extract ||
+			    (get.function.statistics && !get.function.statistics_extended)) {
 				//! Either 'statistics_extended' needs to be set or 'statistics' needs to be NULL
 				col.supports_pushdown_extract = PushdownExtractSupport::DISABLED;
 				continue;
