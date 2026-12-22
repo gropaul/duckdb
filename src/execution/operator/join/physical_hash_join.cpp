@@ -1402,8 +1402,8 @@ public:
 		sink.hash_table->GetSinkCollection().GetSizesAndCounts(partition_sizes, partition_counts);
 		sink.total_size = sink.hash_table->GetTotalSize(partition_sizes, partition_counts, sink.max_partition_size,
 		                                                sink.max_partition_count);
-		sink.probe_side_requirement =
-		    GetPartitioningSpaceRequirement(sink.context, op.types, sink.hash_table->GetRadixBits(), sink.num_threads);
+		sink.probe_side_requirement = GetPartitioningSpaceRequirement(
+		    sink.context, sink.probe_types, sink.hash_table->GetRadixBits(), sink.num_threads);
 
 		sink.temporary_memory_state->SetMinimumReservation(
 		    sink.max_partition_size + sink.hash_table->PointerTableSize(sink.max_partition_count) +
