@@ -338,7 +338,7 @@ public:
 	};
 
 	JoinHashTable(ClientContext &context, const PhysicalOperator &op, const vector<JoinCondition> &conditions,
-	              vector<LogicalType> build_types, JoinType type, idx_t initial_radix_bits,
+	              vector<LogicalType> build_types, JoinType type, idx_t initial_sink_radix_bits,
 	              const vector<idx_t> &output_columns, unique_ptr<ResidualPredicateInfo> residual_p,
 	              optional_ptr<Expression> predicate_ptr = nullptr, const vector<idx_t> &output_in_probe = {});
 	~JoinHashTable();
@@ -758,6 +758,9 @@ public:
 	idx_t GetRadixBits() const {
 		return radix_bits;
 	}
+	idx_t GetInitialSinkRadixBits() const {
+		return initial_sink_radix_bits;
+	}
 
 	//! For a LOAD_FACTOR of 2.0, the HT is between 25% and 50% full
 	static constexpr double DEFAULT_LOAD_FACTOR = 2.0;
@@ -921,6 +924,8 @@ private:
 
 	//! The current number of radix bits used to partition
 	idx_t radix_bits;
+	//! The number of radix bits used during Sink
+	idx_t initial_sink_radix_bits;
 
 	//! Bits set to 1 for currently active partitions
 	ValidityMask current_partitions;

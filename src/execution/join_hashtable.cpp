@@ -118,13 +118,14 @@ JoinHashTable::InsertState::InsertState(const JoinHashTable &ht)
 
 JoinHashTable::JoinHashTable(ClientContext &context_p, const PhysicalOperator &op_p,
                              const vector<JoinCondition> &conditions_p, vector<LogicalType> btypes, JoinType type_p,
-                             const idx_t initial_radix_bits, const vector<idx_t> &output_columns_p,
+                             const idx_t initial_sink_radix_bits_p, const vector<idx_t> &output_columns_p,
                              unique_ptr<ResidualPredicateInfo> residual_p, optional_ptr<Expression> predicate_ptr,
                              const vector<idx_t> &output_in_probe)
     : context(context_p), op(op_p), buffer_manager(BufferManager::GetBufferManager(context)), conditions(conditions_p),
       build_types(std::move(btypes)), output_columns(output_columns_p), tuple_size(0),
       vfound(Value::BOOLEAN(false), count_t(STANDARD_VECTOR_SIZE)), join_type(type_p), finalized(false),
-      has_null(false), residual_predicate(predicate_ptr), radix_bits(initial_radix_bits) {
+      has_null(false), residual_predicate(predicate_ptr), radix_bits(initial_sink_radix_bits_p),
+      initial_sink_radix_bits(initial_sink_radix_bits_p) {
 	// store residual predicate information
 	residual_info = std::move(residual_p);
 	lhs_output_in_probe = output_in_probe;
@@ -3467,6 +3468,7 @@ void JoinHashTable::ResetForNewIterationSinglePartition() {
 	// and re-creating many radix partitions when only one thread builds the hash table. This also
 	// keeps an unpublished shell consistent with the global radix bits when it is recycled.
 	radix_bits = 0;
+	initial_sink_radix_bits = 0;
 	InitializePartitionMasks();
 	perfect_hash_candidate.reset();
 	perfect_hash_table.reset();
