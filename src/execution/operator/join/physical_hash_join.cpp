@@ -457,6 +457,17 @@ public:
 		return reservation > retained_size ? reservation - retained_size : 0;
 	}
 
+	//! Whether one partition holds so much of the build side that repartitioning does not help
+	bool HTIsVeryVerySkewed() const {
+		// if the sink was with only one partition, we don't count is as skewed.
+		// This can e.g. happen if reusing the HT for a recursive CTE with on sink partition
+		if (hash_table->GetInitialSinkRadixBits() == 0) {
+			return false;
+		}
+		const auto max_partition_ht_size = max_partition_size + hash_table->PointerTableSize(max_partition_count);
+		return static_cast<double>(max_partition_ht_size) >= 0.8 * static_cast<double>(total_size);
+	}
+
 	idx_t GetMaxInMemoryHTSize() const {
 		// The external minimum reservation can exceed the memory limit.
 		return MinValue(temporary_memory_state->GetReservation(),
@@ -1454,9 +1465,7 @@ SinkFinalizeType PhysicalHashJoin::Finalize(Pipeline &pipeline, Event &event, Cl
 		sink.temporary_memory_state->SetRemainingSizeAndUpdateReservation(context.GetContext(), sink.total_size);
 
 		const auto max_partition_ht_size = sink.max_partition_size + ht.PointerTableSize(sink.max_partition_count);
-		const auto very_very_skewed = // No point in repartitioning if it's this skewed
-		    static_cast<double>(max_partition_ht_size) >= 0.8 * static_cast<double>(sink.total_size);
-		if (!very_very_skewed && max_partition_ht_size > sink.GetMaxExternalHTSize()) {
+		if (!sink.HTIsVeryVerySkewed() && max_partition_ht_size > sink.GetMaxExternalHTSize()) {
 			// We have to repartition
 			const auto radix_bits_before = ht.GetRadixBits();
 			ht.SetRepartitionRadixBits(sink.GetMaxExternalHTSize(), sink.max_partition_size, sink.max_partition_count);
