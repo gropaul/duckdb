@@ -1485,6 +1485,8 @@ SinkFinalizeType PhysicalHashJoin::Finalize(Pipeline &pipeline, Event &event, Cl
 			sink.hash_table->PrepareExternalFinalize(sink.GetMaxExternalHTSize());
 			sink.ScheduleFinalize(pipeline, event);
 		}
+		// The probe spill is partitioned like the build side, so create it once the radix bits are set
+		sink.InitializeProbeSpill();
 		sink.finalized = true;
 		return SinkFinalizeType::READY;
 	}
@@ -1642,7 +1644,6 @@ unique_ptr<OperatorState> PhysicalHashJoin::GetOperatorState(ExecutionContext &c
 
 	if (sink.external) {
 		state->spill_chunk.Initialize(allocator, sink.probe_types, vector<bool>(sink.probe_types.size(), false));
-		sink.InitializeProbeSpill();
 	}
 
 	if (CanUseCompressedProbe(sink, conditions)) {
@@ -1697,9 +1698,6 @@ OperatorResultType PhysicalHashJoin::ExecuteInternal(ExecutionContext &context, 
 			// Every Finalize decides again whether the join is external
 			state.spill_chunk.Initialize(BufferAllocator::Get(context.client), sink.probe_types,
 			                             vector<bool>(sink.probe_types.size(), false));
-		}
-		if (!sink.probe_spill) {
-			sink.InitializeProbeSpill();
 		}
 		state.spill_state = sink.probe_spill->RegisterThread();
 		state.initialized = true;
