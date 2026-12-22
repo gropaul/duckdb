@@ -865,9 +865,8 @@ public:
 	idx_t GetRetainedDictionarySize() const;
 	//! Get the remaining size of the unbuilt partitions
 	idx_t GetRemainingSize() const;
-	//! Sets number of radix bits according to the max ht size
-	void SetRepartitionRadixBits(const idx_t max_ht_size, const idx_t max_partition_size,
-	                             const idx_t max_partition_count);
+	//! Repartitions the sink collection with more radix bits
+	void SetRepartitionRadixBits(idx_t new_radix_bits);
 	//! Initialized "current_partitions" and "completed_partitions"
 	void InitializePartitionMasks();
 	//! How many partitions are currently active

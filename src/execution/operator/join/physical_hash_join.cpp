@@ -457,6 +457,11 @@ public:
 		return reservation > retained_size ? reservation - retained_size : 0;
 	}
 
+	//! Memory of one external round with radix_bits: the largest partition and the probe partitioning buffers
+	idx_t ExternalRoundSize(idx_t radix_bits) const;
+	//! Radix bits with which an external round fits in max_memory, or is as small as repartitioning can make it
+	idx_t GetRadixBitsForMemory(idx_t max_memory) const;
+
 	//! Whether one partition holds so much of the build side that repartitioning does not help
 	bool HTIsVeryVerySkewed() const {
 		// if the sink was with only one partition, we don't count is as skewed.
@@ -902,6 +907,34 @@ static idx_t GetPartitioningSpaceRequirement(ClientContext &context, const vecto
 	auto num_partitions = RadixPartitioning::NumberOfPartitions(radix_bits);
 
 	return num_threads * num_partitions * size_per_partition;
+}
+
+idx_t HashJoinGlobalSinkState::ExternalRoundSize(const idx_t radix_bits) const {
+	const auto partition_multiplier = RadixPartitioning::NumberOfPartitions(radix_bits - hash_table->GetRadixBits());
+	const auto partition_ht_size = max_partition_size / partition_multiplier +
+	                               hash_table->PointerTableSize(max_partition_count / partition_multiplier);
+	return partition_ht_size + GetPartitioningSpaceRequirement(context, probe_types, radix_bits, num_threads);
+}
+
+idx_t HashJoinGlobalSinkState::GetRadixBitsForMemory(const idx_t max_memory) const {
+	auto radix_bits = hash_table->GetRadixBits();
+	if (ExternalRoundSize(radix_bits) <= max_memory) {
+		return radix_bits;
+	}
+	for (idx_t next_radix_bits = radix_bits + 1; next_radix_bits <= RadixPartitioning::MAX_RADIX_BITS;
+	     next_radix_bits++) {
+		const auto next_round_size = ExternalRoundSize(next_radix_bits);
+		if (next_round_size >= ExternalRoundSize(next_radix_bits - 1)) {
+			// Each partition needs probe buffers per thread, so doubling partitions can add more than the split saves
+			break;
+		}
+		radix_bits = next_radix_bits;
+		if (next_round_size <= max_memory / 4) {
+			// Aim for a round of max_memory / 4
+			break;
+		}
+	}
+	return radix_bits;
 }
 
 static idx_t GetBuildSpaceRequirement(ClientContext &context, const JoinHashTable &ht, idx_t num_threads) {
@@ -1464,11 +1497,16 @@ SinkFinalizeType PhysicalHashJoin::Finalize(Pipeline &pipeline, Event &event, Cl
 		                                  JoinHashTable::LookupSizing::HASH_ONLY);
 		sink.temporary_memory_state->SetRemainingSizeAndUpdateReservation(context.GetContext(), sink.total_size);
 
-		const auto max_partition_ht_size = sink.max_partition_size + ht.PointerTableSize(sink.max_partition_count);
-		if (!sink.HTIsVeryVerySkewed() && max_partition_ht_size > sink.GetMaxExternalHTSize()) {
+		const auto dictionary_size = ht.GetRetainedDictionarySize();
+		const auto max_memory = sink.GetMaxInMemoryHTSize();
+		const auto radix_bits_before = ht.GetRadixBits();
+		const auto radix_bits =
+		    sink.HTIsVeryVerySkewed()
+		        ? radix_bits_before
+		        : sink.GetRadixBitsForMemory(max_memory > dictionary_size ? max_memory - dictionary_size : 0);
+		if (radix_bits != radix_bits_before) {
 			// We have to repartition
-			const auto radix_bits_before = ht.GetRadixBits();
-			ht.SetRepartitionRadixBits(sink.GetMaxExternalHTSize(), sink.max_partition_size, sink.max_partition_count);
+			ht.SetRepartitionRadixBits(radix_bits);
 			DUCKDB_LOG(context, PhysicalOperatorLogType, *this, "PhysicalHashJoin", "Repartition",
 			           {{"partitions_before", to_string(RadixPartitioning::NumberOfPartitions(radix_bits_before))},
 			            {"partitions_after", to_string(RadixPartitioning::NumberOfPartitions(ht.GetRadixBits()))}});

@@ -3358,26 +3358,9 @@ void JoinHashTable::Unpartition() {
 	data_collection = sink_collection->GetUnpartitioned();
 }
 
-void JoinHashTable::SetRepartitionRadixBits(const idx_t max_ht_size, const idx_t max_partition_size,
-                                            const idx_t max_partition_count) {
-	D_ASSERT(max_partition_size + PointerTableSize(max_partition_count) > max_ht_size);
-
-	const auto max_added_bits = RadixPartitioning::MAX_RADIX_BITS - radix_bits;
-	idx_t added_bits = 1;
-	for (; added_bits < max_added_bits; added_bits++) {
-		double partition_multiplier = static_cast<double>(RadixPartitioning::NumberOfPartitions(added_bits));
-
-		auto new_estimated_size = static_cast<double>(max_partition_size) / partition_multiplier;
-		auto new_estimated_count = static_cast<double>(max_partition_count) / partition_multiplier;
-		auto new_estimated_ht_size =
-		    new_estimated_size + static_cast<double>(PointerTableSize(LossyNumericCast<idx_t>(new_estimated_count)));
-
-		if (new_estimated_ht_size <= static_cast<double>(max_ht_size) / 4) {
-			// Aim for an estimated partition size of max_ht_size / 4
-			break;
-		}
-	}
-	radix_bits += added_bits;
+void JoinHashTable::SetRepartitionRadixBits(const idx_t new_radix_bits) {
+	D_ASSERT(new_radix_bits > radix_bits);
+	radix_bits = new_radix_bits;
 	sink_collection = make_uniq<RadixPartitionedTupleData>(buffer_manager, layout_ptr, MemoryTag::HASH_TABLE,
 	                                                       radix_bits, layout_ptr->ColumnCount() - 1, context);
 
