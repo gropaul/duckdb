@@ -452,7 +452,7 @@ public:
 
 	//! The memory available to the hash table: the reservation minus what partitioning the probe side requires
 	idx_t GetMaxExternalHTSize() const {
-		const auto reservation = temporary_memory_state->GetReservation();
+		const auto reservation = GetMaxInMemoryHTSize();
 		const auto retained_size = probe_side_requirement + hash_table->GetRetainedDictionarySize();
 		return reservation > retained_size ? reservation - retained_size : 0;
 	}
