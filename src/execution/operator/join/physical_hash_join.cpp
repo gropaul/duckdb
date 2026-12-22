@@ -346,12 +346,15 @@ static idx_t GetBuildSpaceRequirement(ClientContext &context, const JoinHashTabl
 
 class HashJoinGlobalSinkState : public GlobalSinkState {
 public:
+	//! Radix bits that a new hash table partitions the build side initialy during sink
+	static constexpr idx_t DEFAULT_SINK_RADIX_BITS = 4;
+
 	HashJoinGlobalSinkState(const PhysicalHashJoin &op_p, ClientContext &context_p)
 	    : context(context_p), op(op_p), num_threads(TaskScheduler::GetScheduler(context).NumberOfThreads()),
 	      temporary_memory_state(TemporaryMemoryManager::Get(context.GetContext()).Register(context.GetContext())),
-	      initial_radix_bits(4), finalized(false), active_local_states(0), total_size(0), max_partition_size(0),
-	      max_partition_count(0), probe_side_requirement(0), scanned_data(false) {
-		hash_table = op.InitializeHashTable(context, initial_radix_bits);
+	      finalized(false), active_local_states(0), total_size(0), max_partition_size(0), max_partition_count(0),
+	      probe_side_requirement(0), scanned_data(false) {
+		hash_table = op.InitializeHashTable(context, DEFAULT_SINK_RADIX_BITS);
 		// Reserve the initial partition buffers before upstream hash tables are finalized.
 		auto minimum_reservation = MinValue(temporary_memory_state->GetMinimumReservation(),
 		                                    GetBuildSpaceRequirement(context, *hash_table, num_threads));
@@ -431,8 +434,6 @@ public:
 	//! Temporary memory state for managing this operator's memory usage
 	unique_ptr<TemporaryMemoryState> temporary_memory_state;
 
-	//! Initial radix bits
-	const idx_t initial_radix_bits;
 	//! Global HT used by the join
 	unique_ptr<JoinHashTable> hash_table;
 	//! Whether or not the hash table has been finalized
@@ -454,6 +455,17 @@ public:
 		const auto reservation = temporary_memory_state->GetReservation();
 		const auto retained_size = probe_side_requirement + hash_table->GetRetainedDictionarySize();
 		return reservation > retained_size ? reservation - retained_size : 0;
+	}
+
+	//! Whether one partition holds so much of the build side that repartitioning does not help
+	bool HTIsVeryVerySkewed() const {
+		// if the sink was with only one partition, we don't count is as skewed.
+		// This can e.g. happen if reusing the HT for a recursive CTE with on sink partition
+		if (hash_table->GetInitialSinkRadixBits() == 0) {
+			return false;
+		}
+		const auto max_partition_ht_size = max_partition_size + hash_table->PointerTableSize(max_partition_count);
+		return static_cast<double>(max_partition_ht_size) >= 0.8 * static_cast<double>(total_size);
 	}
 
 	idx_t GetMaxInMemoryHTSize() const {
@@ -654,11 +666,11 @@ void HashJoinGlobalSinkState::PublishLayoutIfFirst(HashJoinLocalSinkState &lstat
 }
 
 unique_ptr<JoinHashTable> PhysicalHashJoin::InitializeHashTable(ClientContext &context,
-                                                                const idx_t initial_radix_bits) const {
-	auto result =
-	    make_uniq<JoinHashTable>(context, *this, conditions, payload_columns.col_types, join_type, initial_radix_bits,
-	                             rhs_output_columns.col_idxs, residual_info ? residual_info->Copy() : nullptr,
-	                             predicate ? predicate.get() : nullptr, lhs_output_in_probe);
+                                                                const idx_t initial_sink_radix_bits) const {
+	auto result = make_uniq<JoinHashTable>(context, *this, conditions, payload_columns.col_types, join_type,
+	                                       initial_sink_radix_bits, rhs_output_columns.col_idxs,
+	                                       residual_info ? residual_info->Copy() : nullptr,
+	                                       predicate ? predicate.get() : nullptr, lhs_output_in_probe);
 
 	if (!delim_types.empty() && join_type == JoinType::MARK) {
 		// correlated MARK join
@@ -1338,7 +1350,7 @@ public:
 
 public:
 	void Schedule() override {
-		D_ASSERT(sink.hash_table->GetRadixBits() > sink.initial_radix_bits);
+		D_ASSERT(sink.hash_table->GetRadixBits() > sink.hash_table->GetInitialSinkRadixBits());
 		auto block_size = sink.hash_table->buffer_manager.GetBlockSize();
 
 		idx_t total_size = 0;
@@ -1353,8 +1365,8 @@ public:
 		auto blocks_per_vector = MaxValue<idx_t>(STANDARD_VECTOR_SIZE / count_per_block, 2);
 
 		// Assume 8 blocks per partition per thread (4 input, 4 output)
-		auto partition_multiplier =
-		    RadixPartitioning::NumberOfPartitions(sink.hash_table->GetRadixBits() - sink.initial_radix_bits);
+		auto partition_multiplier = RadixPartitioning::NumberOfPartitions(sink.hash_table->GetRadixBits() -
+		                                                                  sink.hash_table->GetInitialSinkRadixBits());
 		auto thread_memory = 2 * blocks_per_vector * partition_multiplier * block_size;
 		auto repartition_threads = MaxValue<idx_t>(sink.temporary_memory_state->GetReservation() / thread_memory, 1);
 
@@ -1390,8 +1402,8 @@ public:
 		sink.hash_table->GetSinkCollection().GetSizesAndCounts(partition_sizes, partition_counts);
 		sink.total_size = sink.hash_table->GetTotalSize(partition_sizes, partition_counts, sink.max_partition_size,
 		                                                sink.max_partition_count);
-		sink.probe_side_requirement =
-		    GetPartitioningSpaceRequirement(sink.context, op.types, sink.hash_table->GetRadixBits(), sink.num_threads);
+		sink.probe_side_requirement = GetPartitioningSpaceRequirement(
+		    sink.context, sink.probe_types, sink.hash_table->GetRadixBits(), sink.num_threads);
 
 		sink.temporary_memory_state->SetMinimumReservation(
 		    sink.max_partition_size + sink.hash_table->PointerTableSize(sink.max_partition_count) +
@@ -1453,9 +1465,7 @@ SinkFinalizeType PhysicalHashJoin::Finalize(Pipeline &pipeline, Event &event, Cl
 		sink.temporary_memory_state->SetRemainingSizeAndUpdateReservation(context.GetContext(), sink.total_size);
 
 		const auto max_partition_ht_size = sink.max_partition_size + ht.PointerTableSize(sink.max_partition_count);
-		const auto very_very_skewed = // No point in repartitioning if it's this skewed
-		    static_cast<double>(max_partition_ht_size) >= 0.8 * static_cast<double>(sink.total_size);
-		if (!very_very_skewed && max_partition_ht_size > sink.GetMaxExternalHTSize()) {
+		if (!sink.HTIsVeryVerySkewed() && max_partition_ht_size > sink.GetMaxExternalHTSize()) {
 			// We have to repartition
 			const auto radix_bits_before = ht.GetRadixBits();
 			ht.SetRepartitionRadixBits(sink.GetMaxExternalHTSize(), sink.max_partition_size, sink.max_partition_count);
@@ -1475,6 +1485,8 @@ SinkFinalizeType PhysicalHashJoin::Finalize(Pipeline &pipeline, Event &event, Cl
 			sink.hash_table->PrepareExternalFinalize(sink.GetMaxExternalHTSize());
 			sink.ScheduleFinalize(pipeline, event);
 		}
+		// The probe spill is partitioned like the build side, so create it once the radix bits are set
+		sink.InitializeProbeSpill();
 		sink.finalized = true;
 		return SinkFinalizeType::READY;
 	}
@@ -1632,7 +1644,6 @@ unique_ptr<OperatorState> PhysicalHashJoin::GetOperatorState(ExecutionContext &c
 
 	if (sink.external) {
 		state->spill_chunk.Initialize(allocator, sink.probe_types, vector<bool>(sink.probe_types.size(), false));
-		sink.InitializeProbeSpill();
 	}
 
 	if (CanUseCompressedProbe(sink, conditions)) {
@@ -1687,9 +1698,6 @@ OperatorResultType PhysicalHashJoin::ExecuteInternal(ExecutionContext &context, 
 			// Every Finalize decides again whether the join is external
 			state.spill_chunk.Initialize(BufferAllocator::Get(context.client), sink.probe_types,
 			                             vector<bool>(sink.probe_types.size(), false));
-		}
-		if (!sink.probe_spill) {
-			sink.InitializeProbeSpill();
 		}
 		state.spill_state = sink.probe_spill->RegisterThread();
 		state.initialized = true;
